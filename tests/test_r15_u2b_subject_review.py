@@ -30,6 +30,50 @@ from suzka.runtime.event_journal import EventLifecycle
 from test_r15_p1_owner_bridge import scenario
 
 
+from suzka.r15.state_port import Q1ProtocolIssueReceipt
+from suzka.runtime.context import ContextStatus
+
+
+def _bootstrap_and_issue_q1(client: TestClient, provider, session: str) -> None:
+    """A REAL internal Actor issue record, before the first token-bound Q1 E.
+
+    Nothing supplied in the Chat text causes the issue. This is the TEST
+    invoking the internal, code-owned cooperative task issuer deliberately.
+    """
+    frames = tuple(
+        frame
+        for frame in client.app.state.main_loop.context_registry.state.frames
+        if frame.source_session_id == session and frame.status is ContextStatus.ACTIVE
+    )
+    if frames:
+        # Repeated/unkeyed later turn: do NOT issue a new joint task to make
+        # a stale token or arbitrary model reply newly admissible.
+        return
+    with patch.object(provider, "generate", return_value="context bootstrap, no Q1"):
+        response = client.post(
+            "/api/chat",
+            json={
+                "message": "initialize anonymous scoped context",
+                "attachments": [],
+                "client_session_id": session,
+            },
+        )
+    assert response.status_code == 200, response.text[:200]
+    port = client.app.state.r15_state_port
+    issued = client.app.state.agent_runtime.submit(
+        AgentEventType.Q1_PROTOCOL_ISSUE,
+        AgentEventSource.RUNTIME_Q1_PROTOCOL_ISSUE,
+        port._issue_source_bound_q1_protocol,
+    ).result(timeout=30)
+    assert isinstance(issued.value, Q1ProtocolIssueReceipt)
+    assert issued.value.event.event_id == issued.event.event_id
+    assert issued.value.event.event_sequence == issued.event.processing_sequence
+    assert (
+        issued.value.context_id
+        == client.app.state.main_loop.context_registry.state.current_context_id
+    )
+
+
 USER_A = "共同の比較課題Q1について私は案Aを暫定的に選びます。"
 USER_B = "共同の比較課題Q1について私は案Bを暫定的に選びます。"
 SELF_A = "共同の比較課題Q1についてSuzkaは案Aを暫定的に選びます。正解は未検証です。"
@@ -45,6 +89,7 @@ def _chat(
     token: str | None = "opaque-first-q1",
     session: str = "u2b-q1",
 ) -> str:
+    _bootstrap_and_issue_q1(client, provider, session)
     request = {
         "message": user,
         "attachments": [],
@@ -515,3 +560,122 @@ def test_u2b_does_not_mutate_preexisting_u3_narrative_or_u4_attempt(
         assert store.self_model_state["revision"] == 1
     finally:
         stages.close()
+
+
+def test_same_wording_without_actor_issued_q1_never_adopts_relationship(
+    tmp_path: Path,
+) -> None:
+    """An A/B pair from user/model text alone MUST NOT create Subject issue."""
+    app, provider, *_ = scenario(tmp_path, no_reveal=True)
+    with TestClient(app) as client:
+        with patch.object(provider, "generate", return_value=SELF_B):
+            reply = client.post(
+                "/api/chat",
+                json={
+                    "message": USER_A,
+                    "attachments": [],
+                    "client_session_id": "u2-q1-no-issuer",
+                    "interlocutor_key": "claimed-only",
+                },
+            )
+        assert reply.status_code == 200
+        with pytest.raises(AgentRuntimeExecutionError):
+            _review(client)
+        assert client.app.state.r15_state_port.relationship.snapshot().revision == 0
+        assert (
+            client.app.state.agent_state_store.load().relationship_state["revision"]
+            == 0
+        )
+
+
+def test_issue_handler_requires_exact_internal_actor_source(tmp_path: Path) -> None:
+    app, provider, *_ = scenario(tmp_path, no_reveal=True)
+    with TestClient(app) as client:
+        with patch.object(provider, "generate", return_value="initial anonymous chat"):
+            initial = client.post(
+                "/api/chat",
+                json={
+                    "message": "prepare active Context, not a task issue",
+                    "attachments": [],
+                    "client_session_id": "u2-q1-invalid-issuer",
+                },
+            )
+        assert initial.status_code == 200
+        port = client.app.state.r15_state_port
+        with pytest.raises(QualifiedInteractionUnavailable):
+            port._issue_source_bound_q1_protocol()
+        rejected = client.app.state.agent_runtime.submit(
+            AgentEventType.Q1_PROTOCOL_ISSUE,
+            AgentEventSource.API_CHAT,
+            port._issue_source_bound_q1_protocol,
+        )
+        with pytest.raises(AgentRuntimeExecutionError):
+            rejected.result(timeout=30)
+        with patch.object(provider, "generate", return_value=SELF_B):
+            message = client.post(
+                "/api/chat",
+                json={
+                    "message": USER_A,
+                    "attachments": [],
+                    "client_session_id": "u2-q1-invalid-issuer",
+                    "interlocutor_key": "caller-only",
+                },
+            )
+        assert message.status_code == 200
+        with pytest.raises(AgentRuntimeExecutionError):
+            _review(client)
+        assert port.relationship.snapshot().revision == 0
+
+
+def test_q1_issuance_in_other_context_does_not_authorize_first_binding(
+    tmp_path: Path,
+) -> None:
+    app, provider, *_ = scenario(tmp_path, no_reveal=True)
+    with TestClient(app) as client:
+        _bootstrap_and_issue_q1(client, provider, "u2-issuer-session-a")
+        with patch.object(provider, "generate", return_value=SELF_B):
+            response = client.post(
+                "/api/chat",
+                json={
+                    "message": USER_A,
+                    "attachments": [],
+                    "client_session_id": "u2-issuer-session-b",
+                    "interlocutor_key": "opaque-unbound-b",
+                },
+            )
+        assert response.status_code == 200
+        with pytest.raises(AgentRuntimeExecutionError):
+            _review(client)
+        assert client.app.state.r15_state_port.relationship.snapshot().revision == 0
+
+
+def test_intervening_chat_after_issuance_invalidates_previous_q1_contract(
+    tmp_path: Path,
+) -> None:
+    app, provider, *_ = scenario(tmp_path, no_reveal=True)
+    with TestClient(app) as client:
+        _bootstrap_and_issue_q1(client, provider, "u2-issuer-intervening")
+        with patch.object(provider, "generate", return_value="not a Q1 answer"):
+            intermediate = client.post(
+                "/api/chat",
+                json={
+                    "message": "intervening turn after internal Q1 issuance",
+                    "attachments": [],
+                    "client_session_id": "u2-issuer-intervening",
+                },
+            )
+        assert intermediate.status_code == 200
+        with patch.object(provider, "generate", return_value=SELF_B):
+            source = client.post(
+                "/api/chat",
+                json={
+                    "message": USER_A,
+                    "attachments": [],
+                    "client_session_id": "u2-issuer-intervening",
+                    "interlocutor_key": "opaque-later",
+                },
+            )
+        assert source.status_code == 200
+        with pytest.raises(AgentRuntimeExecutionError):
+            _review(client)
+        assert client.app.state.r15_state_port.relationship.snapshot().revision == 0

@@ -49,7 +49,6 @@ from suzka.runtime.event_journal import (
     EventLifecycle,
 )
 from suzka.runtime.state_wal import (
-    BaselineRecord,
     StateWAL,
     StateWALError,
     TransitionRecord,
@@ -320,13 +319,67 @@ class QualifiedInteractionSourceGate:
             if index < 1 or transition.candidate_snapshot.schema_version != 10:
                 raise QualifiedInteractionUnavailable("event-time WAL unavailable")
             previous = wal.records[index - 1]
-            if not isinstance(previous, (BaselineRecord, TransitionRecord)):
-                raise QualifiedInteractionUnavailable("prior WAL record unavailable")
-            prior = (
-                previous.candidate_snapshot
-                if isinstance(previous, TransitionRecord)
-                else previous.baseline_snapshot
+            # INDEPENDENT TASK-ISSUANCE SOURCE. A user/model Q1 string is
+            # NOT authorization that Suzka had started a cooperative task.
+            # A real internal Actor Q1_PROTOCOL_ISSUE must have committed
+            # immediately before E in this exact Context and WAL generation.
+            if (
+                not isinstance(previous, TransitionRecord)
+                or previous.event_type != AgentEventType.Q1_PROTOCOL_ISSUE.value
+                or previous.event_source
+                != AgentEventSource.RUNTIME_Q1_PROTOCOL_ISSUE.value
+                or previous.processing_sequence + 1 != sequence
+                or previous.candidate_snapshot.schema_version != 10
+            ):
+                raise QualifiedInteractionUnavailable(
+                    "no independent Actor-issued Q1 cooperation contract"
+                )
+            # This internal no-external-participant event commits R07
+            # COMPLETED and a genuine StateWAL transition; it intentionally
+            # has no external TRANSACTION_COMPLETED lifecycle.
+            issued_id = str(previous.event_id)
+            issued_rows = tuple(
+                row for row in inspected.records if row.event_id == issued_id
             )
+            if (
+                sum(
+                    row.lifecycle is EventLifecycle.ACCEPTED
+                    and row.event_type is AgentEventType.Q1_PROTOCOL_ISSUE
+                    and row.source is AgentEventSource.RUNTIME_Q1_PROTOCOL_ISSUE
+                    for row in issued_rows
+                )
+                != 1
+                or sum(
+                    row.lifecycle is EventLifecycle.COMPLETED
+                    and row.processing_sequence == previous.processing_sequence
+                    and row.event_type is AgentEventType.Q1_PROTOCOL_ISSUE
+                    and row.source is AgentEventSource.RUNTIME_Q1_PROTOCOL_ISSUE
+                    for row in issued_rows
+                )
+                != 1
+                or any(row.lifecycle is EventLifecycle.FAILED for row in issued_rows)
+            ):
+                raise QualifiedInteractionUnavailable(
+                    "internal Q1 issuance is not terminal in R07"
+                )
+            prior = previous.candidate_snapshot
+            issued_context = prior.context_state
+            issued_frames = tuple(
+                frame
+                for frame in issued_context.frames
+                if frame.context_id == record.context_id
+            )
+            if (
+                issued_context.current_context_id != record.context_id
+                or len(issued_frames) != 1
+                or issued_frames[0].status != ContextStatus.ACTIVE.value
+                or issued_frames[0].participant_refs
+                or issued_frames[0].source_channel != episode.source_channel
+                or issued_frames[0].source_session_id != episode.source_session_id
+            ):
+                raise QualifiedInteractionUnavailable(
+                    "Q1 issuance lacks prior anonymous committed Context"
+                )
             candidate = transition.candidate_snapshot
             if (
                 transition.previous_record_hash != previous.record_hash

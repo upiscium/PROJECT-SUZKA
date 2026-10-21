@@ -14,6 +14,7 @@ from suzka.r15.interaction_producer import (
     QualifiedInteractionSourceGate,
     QualifiedInteractionUnavailable,
 )
+from suzka.r15.common import EventRef
 from suzka.r15.attempt_producer import (
     QualifiedSelfAttemptGate,
     QualifiedSelfAttemptUnavailable,
@@ -30,7 +31,7 @@ from suzka.runtime.agent_runtime import (
     AgentEventType,
     AgentRuntime,
 )
-from suzka.runtime.agent_state import AgentStateStore
+from suzka.runtime.agent_state import AgentStateStore, AgentStateSnapshotV10
 from suzka.runtime.event_journal import EventJournal
 from suzka.runtime.state_wal import StateWAL
 from suzka.memory import DualMemorySystem, ExperienceStore
@@ -47,7 +48,7 @@ from suzka.r15.relationship_system import (
     RelationshipSystem,
 )
 from suzka.r15.self_model_system import SelfAttemptResult, SelfModelSystem
-from suzka.runtime.context import ContextRegistry
+from suzka.runtime.context import ContextRegistry, ContextStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,19 @@ class R15TechnicalSnapshot:
         return cls(
             relationship, narrative, self_model, NarrativeContinuation.empty(narrative)
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Q1ProtocolIssueReceipt:
+    """Process-local result; only the R07/WAL event is durable Source evidence."""
+
+    event: EventRef
+    context_id: str
+
+    def __post_init__(self) -> None:
+        if type(self.event) is not EventRef or type(self.context_id) is not str:
+            raise QualifiedInteractionUnavailable("Q1 protocol receipt malformed")
+        self.event.__post_init__()
 
 
 class R15StatePort:
@@ -185,6 +199,64 @@ class R15StatePort:
                     wal,
                     contexts,
                 )
+            )
+
+    def _issue_source_bound_q1_protocol(self) -> Q1ProtocolIssueReceipt:
+        """Emit one prior independently committed *Actor-owned* Q1 start.
+
+        A code-owned required joint selection is not a valid Source merely
+        because a user/model says 'Q1'. This internal serial event declares
+        the exact closed protocol in a pre-existing anonymous R09 Context.
+        Its R07 terminal and WAL transition (not this process receipt) are
+        the evidence a later U2 source reader must independently rejoin.
+        """
+        with self._owner_lock:
+            runtime = self._private_read_runtime
+            store = self._private_read_store
+            event = None if runtime is None else runtime.current_event()
+            if (
+                type(runtime) is not AgentRuntime
+                or type(store) is not AgentStateStore
+                or type(event) is not AgentEvent
+                or event.event_type is not AgentEventType.Q1_PROTOCOL_ISSUE
+                or event.source is not AgentEventSource.RUNTIME_Q1_PROTOCOL_ISSUE
+                or type(event.processing_sequence) is not int
+                or event.processing_sequence <= 0
+            ):
+                raise QualifiedInteractionUnavailable(
+                    "Q1 protocol requires the internal serialized Actor source"
+                )
+            committed = store.load()
+            if not isinstance(committed, AgentStateSnapshotV10):
+                raise QualifiedInteractionUnavailable("Q1 requires committed v10")
+            state = self.relationship._registry.state
+            if state != committed.context_state.to_registry_state():
+                raise QualifiedInteractionUnavailable(
+                    "Q1 Context differs from committed R09"
+                )
+            context_id = state.current_context_id
+            frames = tuple(
+                frame for frame in state.frames if frame.context_id == context_id
+            )
+            if (
+                context_id is None
+                or len(frames) != 1
+                or frames[0].status is not ContextStatus.ACTIVE
+                or frames[0].source_channel != "chat"
+                or frames[0].source_session_id is None
+                or frames[0].participant_refs
+                or self.relationship.snapshot().revision != 0
+            ):
+                raise QualifiedInteractionUnavailable(
+                    "Q1 issuance needs one active anonymous committed Context"
+                )
+            return Q1ProtocolIssueReceipt(
+                EventRef(
+                    event.event_id,
+                    event.processing_sequence,
+                    event.requested_at,
+                ),
+                context_id,
             )
 
     def _review_source_qualified_q1_interaction(self) -> RelationshipIssueReviewResult:
