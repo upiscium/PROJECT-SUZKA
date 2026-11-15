@@ -16,15 +16,18 @@ export function ChatClient() {
   const [history, setHistory] = useState<ChatTurn[]>([]);
   const mutation = useMutation({
     mutationFn: api.chat,
-    onSuccess: (result, variables) => {
-      setHistory((current) => [
-        ...current,
-        { role: "user", content: variables.message },
-        { role: "assistant", content: result.response, result },
-      ]);
+    onMutate: (variables) => {
+      setHistory((current) => [...current, { role: "user", content: variables.message }]);
       setMessage("");
     },
+    onSuccess: (result) => {
+      setHistory((current) => [...current, { role: "assistant", content: result.response, result }]);
+    },
   });
+
+  const send = () => {
+    if (message.trim() && !mutation.isPending) mutation.mutate({ message, attachments: [], debug: false });
+  };
 
   const latest = [...history].reverse().find((turn) => turn.result)?.result;
 
@@ -54,16 +57,32 @@ export function ChatClient() {
             <p>{turn.content}</p>
           </div>
         ))}
+        {mutation.isPending ? (
+          <div className="chat-bubble assistant pending" role="status" aria-label="KAGYA is responding">
+            <strong>KAGYA</strong>
+            <span className="spinner" aria-hidden="true" />
+          </div>
+        ) : null}
       </Card>
 
       <form
         className="composer"
         onSubmit={(event) => {
           event.preventDefault();
-          if (message.trim()) mutation.mutate({ message, attachments: [], debug: false });
+          send();
         }}
       >
-        <Textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Send a message to PROJECT-KAGYA" />
+        <Textarea
+          value={message}
+          onChange={(event) => setMessage(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault();
+              send();
+            }
+          }}
+          placeholder="Send a message to PROJECT-KAGYA (Ctrl+Enter to send)"
+        />
         <Button disabled={mutation.isPending || !message.trim()} type="submit">{mutation.isPending ? "Sending" : "Send"}</Button>
       </form>
 

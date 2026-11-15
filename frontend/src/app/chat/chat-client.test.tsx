@@ -30,12 +30,35 @@ describe("ChatClient", () => {
     });
     renderWithQuery();
 
-    await userEvent.type(screen.getByPlaceholderText("Send a message to PROJECT-KAGYA"), "hello");
+    await userEvent.type(screen.getByPlaceholderText("Send a message to PROJECT-KAGYA (Ctrl+Enter to send)"), "hello");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
 
     expect(await screen.findByText("Visible answer")).toBeInTheDocument();
     expect(screen.queryByText(/hidden_thought/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/raw prompt/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/retrieved memory/i)).not.toBeInTheDocument();
+  });
+
+  it("shows the user message and a spinner while waiting, and sends with Ctrl+Enter", async () => {
+    let resolve: (value: unknown) => void = () => {};
+    fetchMock.mockReturnValue(new Promise((r) => { resolve = r; }));
+    renderWithQuery();
+
+    await userEvent.type(screen.getByPlaceholderText("Send a message to PROJECT-KAGYA (Ctrl+Enter to send)"), "hi there{Control>}{Enter}{/Control}");
+
+    expect(await screen.findByText("hi there")).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "KAGYA is responding" })).toBeInTheDocument();
+
+    resolve({
+      ok: true,
+      json: async () => ({
+        episode_id: "episode-2",
+        response: "Reply",
+        emotion: { valence: 0, arousal: 0, optimal_loss: 1 },
+        model: { model_id: "google/gemma-4-E4B", adapter_id: null },
+      }),
+    });
+    expect(await screen.findByText("Reply")).toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "KAGYA is responding" })).not.toBeInTheDocument();
   });
 });
