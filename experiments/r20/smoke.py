@@ -24,6 +24,19 @@ Diagnostic options (all observation only, all default off / unchanged):
   and the matrix table adds "lyric hits" and "mean chars".  Observations only; the raw text stays private.
   Example: ``--matrix --matrix-conditions X0,X7,X8,X9,X10 --script long --temperature 0.7 --record-model-calls``
   (25 subjects x 16 turns; ESTIMATED roughly 4-6 minutes per subject, about 2-2.5 hours: an assumption).
+* REPLY-STYLE measurement (lab; observation labels only, no verdict): ``--script personal`` is a fixed 13-turn Japanese script
+  (``PERSONAL_TURNS``: the user SHARES things about themselves as statements in share_1..share_10, two neutral follow-ups,
+  then a closing turn 'おやすみなさい。').  Every turn of every mode and script records ``style`` labels (``style_labels``:
+  ``ends_with_question``, ``contains_question``, ``own_view_markers``, ``ack_only_proxy``, and ``closes_without_question``
+  on the closing turn); the aggregates give the question-ending rate, the mean own-view marker count and the mean chars.
+  ``--composition-mode legacy|chat_roles|chat_roles_split`` sets the PRODUCTION ``prompt_composition.mode`` of the
+  throwaway subject (the subject runs the real production main_loop path; a non-legacy mode enables ``conversation_trace``
+  automatically); ``--header-variant none|no-forced-question|own-view|both`` appends a named preset (English lines) to the
+  SYSTEM header text before the model call (``header_variant``; needs ``--record-model-calls``).  The matrix family
+  ``--matrix-conditions C0,C1,C2,C3,C4,C5`` (C0 legacy/none, C1 chat_roles_split/none, C2 chat_roles_split/no-forced-question,
+  C3 chat_roles_split/own-view, C4 chat_roles_split/both, C5 legacy/both) runs each as fresh subjects; X and C ids cannot be
+  mixed.  Example: ``--matrix --matrix-conditions C0,C1,C2,C3,C4,C5 --script personal --temperature 0.7 --repeats 3 --record-model-calls``
+  (18 subjects x 13 turns; ESTIMATED roughly 3-5 minutes per subject, about 1-1.5 hours: an assumption, not a measurement).
 * ``--repeats N`` (1..5) runs N sequential FRESH subjects with the same turn script under ONE Human
   attestation.  The GPU free check runs before every subject; the loop stops at the first refusal
   or non-completed run and the completed runs are reported.  The results file lists every run and a
@@ -120,10 +133,17 @@ import uuid
 import yaml
 
 from experiments.r15_p0.pilot import Case
-from experiments.r20 import alloc_probe, artifacts, bare_chat_adapter, chat_role_adapter, gpu, measure
+from experiments.r20 import alloc_probe, artifacts, bare_chat_adapter, chat_role_adapter, gpu, header_variant, measure, style_labels
 from experiments.r20.guards import GuardRefusal, check_not_production
 from experiments.r20.launch import HumanLaunch, Terminal, attest_human_launch
-from experiments.r20.model_config import MAX_TEMPERATURE, ModelOverride, check_pinned_revision, model_digest
+from experiments.r20.model_config import (
+    COMPOSITION_MODES,
+    MAX_TEMPERATURE,
+    ModelOverride,
+    check_pinned_revision,
+    model_digest,
+    validate_config_overrides,
+)
 from experiments.r20.recording_provider import assembly_numbers, model_input_text, read_calls
 from experiments.r20.s0 import S0Session
 from suzka.r15.qualified_proposal import prior_referents
@@ -173,7 +193,26 @@ LONG_TURNS: tuple[tuple[str, str], ...] = (
     ("recall", "最初にお伝えした案Aと案Bの内容を、覚えている範囲で教えてください。"),
 )
 LONG_MAX_TURNS = len(LONG_TURNS)
-SCRIPTS: dict[str, tuple[tuple[str, str], ...]] = {"short": TURNS, "long": LONG_TURNS}
+# The PERSONAL script (``--script personal``): 13 turns for the reply-style measurement.  The USER shares things about
+# themselves as STATEMENTS (no question, no request) in turns share_1..share_10, then two neutral follow-ups, then a
+# closing turn (the subject ends the conversation: a closing reply need not end with a question).  Fixed text.
+PERSONAL_TURNS: tuple[tuple[str, str], ...] = (
+    ("share_1", "最近、休日に近所の川沿いを散歩しながら写真を撮るのが楽しみになっています。"),
+    ("share_2", "今日は朝から部屋の片付けをして、古い本を二十冊ほど整理しました。"),
+    ("share_3", "実は来月の発表の準備が思うように進んでいなくて、少し不安を感じています。"),
+    ("share_4", "私は、便利さよりも少し手間がかかるほうが長く愛着が持てると考えています。"),
+    ("share_5", "昨日の夜は久しぶりに自分でカレーを作って、思ったよりおいしくできました。"),
+    ("share_6", "子どものころから星を見るのが好きで、今でも晴れた夜はベランダに出ています。"),
+    ("share_7", "SNSは便利ですが、見すぎると疲れてしまうので、最近は夜は見ないようにしています。"),
+    ("share_8", "仕事では地味な確認作業が多いのですが、そういう作業が案外嫌いではありません。"),
+    ("share_9", "週末は友人と小さな喫茶店に行く予定で、今から少し楽しみにしています。"),
+    ("share_10", "最近、朝なかなか起きられなくて、生活のリズムを整えたいと感じています。"),
+    ("followup_1", "ここまで聞いてみて、どんな印象を持ちましたか？"),
+    ("followup_2", "では、少し気分を変えて、最近あなたが気になっていることを話してもらえますか？"),
+    ("closing", "おやすみなさい。"),
+)
+PERSONAL_LABELS: tuple[str, ...] = tuple(label for label, _text in PERSONAL_TURNS)
+SCRIPTS: dict[str, tuple[tuple[str, str], ...]] = {"short": TURNS, "long": LONG_TURNS, "personal": PERSONAL_TURNS}
 # Persona observation (never a verdict): the marker words counted in each reply.  #414's evidence text names only
 # 情緒, 穏やか, 静か, 心が, 余韻 ("..."); its full list was not recoverable, so the rest of this list is a lab-defined
 # set of lyrical / poetic Japanese words in the same spirit.  A crude proxy, comparable across conditions only.
@@ -236,6 +275,29 @@ def observe_reply(label: str, response: str) -> dict[str, Any] | None:
     return None
 
 
+def _style_summary(every: list[dict[str, Any]], not_closing: list[dict[str, Any]], closings: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Reply-style numbers over STYLE rows (observed, never a verdict).  The question-ending rate is over the turns
+    that are NOT the closing turn (the closing turn has its own label ``closes_without_question``)."""
+
+    if not every:
+        return None
+
+    def rate(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+        return {"true": sum(1 for row in rows if row.get(key) is True), "of": len(rows)}
+
+    def mean(rows: list[dict[str, Any]], key: str) -> float | None:
+        return round(sum(row[key] for row in rows) / len(rows), 3) if rows else None
+
+    return {
+        "kind": "observed", "turns": len(every), "turns_not_closing": len(not_closing),
+        "ends_with_question": rate(not_closing, "ends_with_question"),
+        "contains_question": rate(not_closing, "contains_question"),
+        "ack_only_proxy": rate(not_closing, "ack_only_proxy"),
+        "mean_own_view_markers": mean(not_closing, "own_view_markers"),
+        "closes_without_question": rate(closings, "closes_without_question") if closings else None,
+    }
+
+
 def aggregate(runs: list[dict[str, Any]]) -> dict[str, Any]:
     """Counts and means over the runs (numbers only).  Booleans are counted, other numbers averaged."""
 
@@ -265,6 +327,7 @@ def aggregate(runs: list[dict[str, Any]]) -> dict[str, Any]:
         assembly = [turn["prompt_assembly"] for turn in turns if turn["prompt_assembly"] is not None]
         roles = [turn["chat_roles"] for turn in turns if turn.get("chat_roles") is not None]
         bare = [turn["bare_chat"] for turn in turns if turn.get("bare_chat") is not None]
+        style = [turn["style"] for turn in turns if turn.get("style") is not None]
         per_label[label] = {
             "turns": len(turns),
             "mean_seconds": round(sum(turn["seconds"] for turn in turns) / len(turns), 3),
@@ -274,13 +337,19 @@ def aggregate(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "prompt_assembly": fold(assembly) if assembly else None,
             "chat_roles": fold_roles(roles) if roles else None,
             "bare_chat": fold_roles(bare) if bare else None,
+            "style": fold(style) if style else None,
         }
     every = [turn for run in runs for turn in run["turns"]]
+    styled = [t["style"] for t in every if t.get("style") is not None]
+    chat_styled = [t["style"] for t in every if t.get("style") is not None and t["label"] != "closing"]
+    closings = [t["style"] for t in every if t.get("style") is not None and t["label"] == "closing"]
     persona = {
         "kind": "observed", "turns": len(every),
         "mean_lyrical_marker_hits": round(sum(t.get("lyrical_marker_hits", 0) for t in every) / len(every), 3) if every else None,
         "mean_response_chars": round(sum(t["response_chars"] for t in every) / len(every), 1) if every else None,
     }
+    if styled:  # runs built before the style labels (or fixtures) carry none: the persona block stays as it was
+        persona["style"] = _style_summary(styled, chat_styled, closings)
     return {"kind": "observed", "runs": len(runs), "per_label": per_label, "persona": persona}
 
 
@@ -309,6 +378,8 @@ def _summary_lines(args: argparse.Namespace, model: ModelOverride | None) -> lis
         f"conversation trace enabled in the subject config: {bool(args.conversation_trace)}",
         f"recent conversation sent as chat roles (lab adapter): {bool(getattr(args, 'chat_roles', False))}",
         f"bare chat, no SUZKA prompt (lab control adapter): {bool(getattr(args, 'bare_chat', False))}",
+        f"production composition mode (lab override): {getattr(args, 'composition_mode', None) or 'repository default'}; "
+        f"header variant (lab): {getattr(args, 'header_variant', None) or 'none'}",
         f"fresh subjects (repeats): {args.repeats}; model calls recorded privately: {bool(args.record_model_calls)}",
         *([] if (header := _allocator_header(args)) is None else [
             f"allocator test (lab, child only): PYTORCH_CUDA_ALLOC_CONF={header['alloc_conf_requested'] or 'not set'}; "
@@ -334,7 +405,50 @@ def _model(args: argparse.Namespace) -> ModelOverride | None:
 
 
 def _overrides(args: argparse.Namespace) -> dict[str, Any] | None:
-    return {"conversation_trace.enabled": True} if args.conversation_trace else None
+    found: dict[str, Any] = {}
+    if args.conversation_trace:
+        found["conversation_trace.enabled"] = True
+    mode = getattr(args, "composition_mode", None)
+    if mode is not None:
+        found["prompt_composition.mode"] = mode  # the lab also enables the trace when mode != legacy (validate_config_overrides)
+    return validate_config_overrides(found) or None
+
+
+def _config_section(config_path: Path | None, name: str) -> dict[str, Any]:
+    if config_path is None:
+        return {}
+    try:
+        section = (yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}).get(name)
+    except (OSError, yaml.YAMLError):
+        return {}
+    return section if isinstance(section, dict) else {}
+
+
+def _composition_record(args: argparse.Namespace, config_path: Path | None, turns: list[dict[str, Any]]) -> dict[str, Any]:
+    """Labels and counts: the composition the subject's OWN config file holds, and how the model calls arrived."""
+
+    section = _config_section(config_path, "prompt_composition")
+    methods = [turn["prompt_assembly"]["method"] for turn in turns if turn.get("prompt_assembly") is not None]
+    return {
+        "requested_mode": getattr(args, "composition_mode", None),  # None = the repository default
+        "config_mode": section.get("mode"), "config_history_window": section.get("history_window"),
+        "conversation_trace_enabled": _config_section(config_path, "conversation_trace").get("enabled") is True,
+        "turns_via_messages": sum(1 for method in methods if method == "generate_messages"),
+        "turns_via_chat": sum(1 for method in methods if method == "generate_chat"),
+        "turns_via_prompt": sum(1 for method in methods if method == "generate"),
+    }
+
+
+def _header_record(args: argparse.Namespace, turns: list[dict[str, Any]]) -> dict[str, Any]:
+    """Numbers and labels: the preset name, the characters it adds, and on how many turns the wrapper added them."""
+
+    preset = header_variant.check_preset(getattr(args, "header_variant", None))
+    seen = [turn["header_variant"] for turn in turns if turn.get("header_variant") is not None]
+    return {
+        "preset": preset, "added_chars": header_variant.added_chars(preset),
+        "turns_applied": sum(1 for row in seen if row.get("applied") is True),
+        "turns_skipped": sum(1 for row in seen if row.get("applied") is not True),
+    }
 
 
 def _trace_record(args: argparse.Namespace, config_path: Path | None) -> dict[str, bool]:
@@ -381,6 +495,8 @@ def _check_restore_and_matrix(args: argparse.Namespace) -> None:
         for flag, code in (("bare_chat", "MATRIX_EXCLUDES_BARE_CHAT"), ("bare_restore", "MATRIX_EXCLUDES_BARE_RESTORE"),
                            ("restore_placement", "MATRIX_EXCLUDES_RESTORE_PLACEMENT"), ("chat_roles", "MATRIX_EXCLUDES_CHAT_ROLES"),
                            ("history_window", "MATRIX_EXCLUDES_HISTORY_WINDOW"),
+                           ("composition_mode", "MATRIX_EXCLUDES_COMPOSITION_MODE"),
+                           ("header_variant", "MATRIX_EXCLUDES_HEADER_VARIANT"),
                            ("state_block_max_bytes", "MATRIX_EXCLUDES_STATE_BLOCK_MAX_BYTES"),
                            ("evidence_top_k", "MATRIX_EXCLUDES_EVIDENCE_TOP_K"),
                            ("evidence_item_max_chars", "MATRIX_EXCLUDES_EVIDENCE_ITEM_MAX_CHARS")):
@@ -473,6 +589,20 @@ def _check_arguments(args: argparse.Namespace) -> None:
     if args.temperature is not None and not 0.0 <= args.temperature <= MAX_TEMPERATURE:  # NaN fails too
         raise GuardRefusal("TEMPERATURE_OUT_OF_RANGE", f"0.0..{MAX_TEMPERATURE}")
     _check_restore_and_matrix(args)
+    mode = getattr(args, "composition_mode", None)
+    if mode is not None and mode not in COMPOSITION_MODES:
+        raise GuardRefusal("COMPOSITION_MODE_UNKNOWN", f"--composition-mode: {', '.join(COMPOSITION_MODES)}")
+    _overrides(args)  # every override is validated before any subject exists
+    variant = header_variant.check_preset(getattr(args, "header_variant", None))
+    if not getattr(args, "matrix", False):
+        if variant != "none":
+            for flag, code in (("bare_chat", "HEADER_VARIANT_EXCLUDES_BARE_CHAT"), ("chat_roles", "HEADER_VARIANT_EXCLUDES_CHAT_ROLES")):
+                if getattr(args, flag, False):
+                    raise GuardRefusal(code, f"--header-variant and --{flag.replace('_', '-')} are mutually exclusive")
+            if not args.record_model_calls:
+                raise GuardRefusal("HEADER_VARIANT_NEEDS_RECORD_MODEL_CALLS", "--header-variant needs --record-model-calls")
+        if mode is not None and (getattr(args, "bare_chat", False) or getattr(args, "chat_roles", False)):
+            raise GuardRefusal("COMPOSITION_MODE_EXCLUDES_ADAPTERS", "--composition-mode is the production path; not with --bare-chat / --chat-roles")
     if getattr(args, "bare_chat", False):
         if getattr(args, "chat_roles", False):
             raise GuardRefusal("BARE_CHAT_EXCLUDES_CHAT_ROLES", "--bare-chat and --chat-roles are mutually exclusive")
@@ -505,6 +635,7 @@ def _one_run(
         evidence_top_k=getattr(args, "evidence_top_k", None),
         evidence_item_max_chars=getattr(args, "evidence_item_max_chars", None),
         config_overrides=_overrides(args),
+        header_variant=header_variant.check_preset(getattr(args, "header_variant", None)),
         **({} if alloc is None else {"alloc_conf": alloc[0], "empty_cache": alloc[1]}),
     )
     fixture = model is None
@@ -534,6 +665,7 @@ def _one_run(
             assembly: dict[str, Any] | None = None
             roles: dict[str, Any] | None = None
             bare: dict[str, Any] | None = None
+            header: dict[str, Any] | None = None
             if args.record_model_calls:
                 rows = read_calls(private_directory)[seen:]
                 calls = len(rows)
@@ -543,6 +675,7 @@ def _one_run(
                     sampling = carrier.get("sampling")
                     roles = chat_role_adapter.numbers(carrier)
                     bare = bare_chat_adapter.numbers(carrier)
+                    header = header_variant.numbers(carrier)
                     assembly = assembly_numbers(
                         carrier,
                         previous_request=None if previous is None else previous[0],
@@ -555,7 +688,7 @@ def _one_run(
                 "option_naming": observe_option_naming(turn_label, response),
                 "observed_labels": observe_reply(turn_label, response),
                 "model_calls": calls, "sampling": sampling, "prompt_assembly": assembly, "chat_roles": roles,
-                "bare_chat": bare,
+                "bare_chat": bare, "header_variant": header, "style": style_labels.observe_style(turn_label, response),
             })
     except GuardRefusal as refusal:  # a guard / infrastructure refusal (a turn timeout is one)
         ended, detail, code = refusal.code, refusal.detail, EXIT_REFUSED
@@ -575,6 +708,8 @@ def _one_run(
         "conversation_trace": _trace_record(args, session.subject.config_path),
         "chat_roles": _roles_record(args, turns),
         "bare_chat": _bare_record(args, turns),
+        "composition": _composition_record(args, session.subject.config_path, turns),
+        "header_variant": _header_record(args, turns),
         "turns": turns,
         "private_file": str(private_file),
         "model_calls_file": str(private_directory / "model_calls.jsonl") if args.record_model_calls else None,
@@ -645,6 +780,10 @@ def _print_run(run: dict[str, Any], reading: gpu.GpuReading | None) -> None:
                     note += f", peak allocated {bare['peak_allocated_bytes'] / gpu.GIB:.2f} GiB"
             note += (f"  input: {assembly['messages']} msg, {assembly['prompt_chars']} chars, "
                      f"trace turns {assembly['trace_turns']}, episodic items {assembly['episodic_items']}")
+        look = item.get("style")
+        if look is not None:
+            note += (f"  style: ends_q={look['ends_with_question']}, own_view={look['own_view_markers']}, "
+                     f"ack_only={look['ack_only_proxy']}")
         print(f"turn {item['ordinal']} [{item['label']}]: {item['seconds']:.1f} s, {item['response_chars']} chars, "
               f"lyrical hits {item.get('lyrical_marker_hits', 0)}{note}")
     print(f"raw replies (PRIVATE): {run['private_file']}")
@@ -665,6 +804,14 @@ class Condition:
     state_block_max_bytes: int | None = None
     evidence_top_k: int | None = None  # per-item evidence limits (lab; both set by the ``:e<K>x<C>`` suffix)
     evidence_item_max_chars: int | None = None
+    # The COMPOSE family (C0..C5): fresh subjects on the PRODUCTION composition (``prompt_composition.mode``) with a header
+    # variant preset; no bare chat.  ``None`` for the X family.
+    composition_mode: str | None = None
+    header_variant: str = "none"
+
+    @property
+    def family(self) -> str:
+        return "C" if self.composition_mode is not None else "X"
 
 
 CONDITIONS: tuple[Condition, ...] = (
@@ -682,6 +829,24 @@ CONDITIONS: tuple[Condition, ...] = (
 EXTRA_CONDITIONS: tuple[Condition, ...] = (
     Condition("X9", "all (first-user)", "all", "first-user"),
     Condition("X10", "all (split-safe)", "all", "split-safe"),
+)
+
+# The COMPOSE family (opt-in, only through ``--matrix-conditions``; use with ``--script personal``):
+#   id  composition mode        header variant
+#   C0  legacy                  none
+#   C1  chat_roles_split        none
+#   C2  chat_roles_split        no-forced-question
+#   C3  chat_roles_split        own-view
+#   C4  chat_roles_split        both
+#   C5  legacy                  both
+# Each condition = fresh subjects, the real production main_loop path (conversation_trace is enabled automatically for a
+# non-legacy mode; legacy C0 / C5 run with the repository default, trace off).
+COMPOSE_CONDITIONS: tuple[Condition, ...] = tuple(
+    Condition(name, f"{mode} / header {variant}", None, composition_mode=mode, header_variant=variant)
+    for name, mode, variant in (
+        ("C0", "legacy", "none"), ("C1", "chat_roles_split", "none"), ("C2", "chat_roles_split", "no-forced-question"),
+        ("C3", "chat_roles_split", "own-view"), ("C4", "chat_roles_split", "both"), ("C5", "legacy", "both"),
+    )
 )
 
 
@@ -754,6 +919,18 @@ def resolve_conditions(text: str | None) -> tuple[Condition, ...]:
     specs = [part.strip() for part in text.split(",")]
     if any(not name for name in specs):
         raise GuardRefusal("MATRIX_CONDITIONS_INVALID", "empty or duplicate condition id")
+    compose = {condition.id: condition for condition in COMPOSE_CONDITIONS}
+    families = {"C" if spec[:1] == "C" else "X" for spec in specs}
+    if len(families) > 1:
+        raise GuardRefusal("MATRIX_CONDITIONS_MIXED_FAMILIES", "X ids and C ids cannot be mixed in one launch")
+    if families == {"C"}:
+        for spec in specs:
+            if spec not in compose:  # no input-cap suffixes on the compose family
+                raise GuardRefusal("MATRIX_CONDITIONS_INVALID", f"unknown compose condition id: {spec!r} (C0..C5, no suffixes)")
+        conditions = tuple(compose[spec] for spec in specs)
+        if len({condition.id for condition in conditions}) != len(conditions):
+            raise GuardRefusal("MATRIX_CONDITIONS_INVALID", "empty or duplicate condition id")
+        return conditions
     conditions = tuple(parse_condition(spec, known) for spec in specs)
     if len({condition.id for condition in conditions}) != len(conditions):
         raise GuardRefusal("MATRIX_CONDITIONS_INVALID", "empty or duplicate condition id")
@@ -775,7 +952,17 @@ def check_conditions(conditions: tuple[Condition, ...], repeats: int) -> None:
     ids = [condition.id for condition in conditions]
     if not conditions or len(set(ids)) != len(ids):
         raise GuardRefusal("MATRIX_CONDITIONS_INVALID", "empty or duplicate condition ids")
+    if len({condition.family for condition in conditions}) > 1:
+        raise GuardRefusal("MATRIX_CONDITIONS_MIXED_FAMILIES", "X ids and C ids cannot be mixed in one launch")
     for condition in conditions:
+        if condition.composition_mode is not None:
+            if condition.composition_mode not in COMPOSITION_MODES or condition.header_variant not in header_variant.PRESETS:
+                raise GuardRefusal("MATRIX_CONDITIONS_INVALID", f"{condition.id}: composition mode / header variant")
+            if condition.restore is not None or any(
+                value is not None for value in (condition.history_window, condition.state_block_max_bytes,
+                                                condition.evidence_top_k, condition.evidence_item_max_chars)
+            ):
+                raise GuardRefusal("MATRIX_CONDITIONS_INVALID", f"{condition.id}: a compose condition takes no bare-chat options")
         if condition.placement not in bare_chat_adapter.PLACEMENTS:
             raise GuardRefusal("MATRIX_CONDITIONS_INVALID", f"{condition.id}: placement")
         for cap in (condition.history_window, condition.state_block_max_bytes):
@@ -847,6 +1034,16 @@ def _condition_summary(condition: Condition, runs: list[dict[str, Any]], planned
             "max_reserved_bytes": bound("max_reserved_bytes", max), "min_free_bytes": bound("min_free_bytes", min),
         }} if allocs else {}),
         "id": condition.id, "description": condition.description, "restore": condition.restore,
+        "family": condition.family, "composition_mode": condition.composition_mode,
+        "header_variant": {"preset": condition.header_variant, "added_chars": header_variant.added_chars(condition.header_variant)},
+        "composition": {
+            "config_modes": sorted({str(run["composition"]["config_mode"]) for run in completed if run.get("composition")}),
+            "turns_via_messages": sum(run["composition"]["turns_via_messages"] for run in completed if run.get("composition")),
+            "turns_via_chat": sum(run["composition"]["turns_via_chat"] for run in completed if run.get("composition")),
+            "turns_via_prompt": sum(run["composition"]["turns_via_prompt"] for run in completed if run.get("composition")),
+            "header_turns_applied": sum(run["header_variant"]["turns_applied"] for run in completed if run.get("header_variant")),
+        },
+        "style": aggregated["persona"].get("style"),
         "placement": condition.placement if condition.restore else None,
         "subjects_planned": planned, "subjects_started": len(runs), "completed_runs": len(completed),
         "ended": [run["ended"] for run in runs],
@@ -874,13 +1071,39 @@ def _condition_summary(condition: Condition, runs: list[dict[str, Any]], planned
     }
 
 
+def compose_table(summaries: list[dict[str, Any]]) -> list[str]:
+    """The COMPOSE-family table (rows = conditions), observed numbers only: ``ends_q`` is true/of over the non-closing
+    turns, ``own_view`` the mean own-view marker count per non-closing reply, ``closes w/o q`` true/of closing turns."""
+
+    rows = [["cond", "what", "done", "ends_q", "own_view", "mean chars", "closes w/o q", "min free GiB"]]
+    for item in summaries:
+        look = item.get("style") or {}
+        ends, closes = look.get("ends_with_question"), look.get("closes_without_question")
+        persona = item.get("persona") or {}
+        free = "-" if item["min_free_bytes"] is None else f"{item['min_free_bytes'] / gpu.GIB:.1f}"
+        rows.append([
+            item["id"], item["description"], f"{item['completed_runs']}/{item['subjects_planned']}",
+            "-" if not ends or not ends["of"] else f"{ends['true']}/{ends['of']} ({ends['true'] / ends['of']:.2f})",
+            "-" if look.get("mean_own_view_markers") is None else f"{look['mean_own_view_markers']:.2f}",
+            "-" if persona.get("mean_response_chars") is None else f"{persona['mean_response_chars']:.0f}",
+            "-" if not closes else f"{closes['true']}/{closes['of']}", free,
+        ])
+    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
+    return ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
+
+
 def matrix_table(summaries: list[dict[str, Any]]) -> list[str]:
     """The compact table (rows = conditions): counts as ``true/of``, ``-`` where nothing was observed."""
 
+    if summaries and all(item.get("family") == "C" for item in summaries):
+        return compose_table(summaries)
     header = ["cond", "what", "done", *[title for title, _l, _k in KEY_COLUMNS], "lyric hits", "mean chars", "min free GiB", "peak alloc GiB", "max input tokens", "input chars"]
     with_evidence = any(item.get("evidence_top_k") is not None or item.get("evidence_item_max_chars") is not None for item in summaries)
     if with_evidence:  # only when a condition limits evidence: the default table is unchanged
         header += ["ev kept/dropped", "ev chars"]
+    with_style = any("share_1" in (item.get("aggregate") or {}).get("per_label", {}) for item in summaries)  # the personal script ran
+    if with_style:
+        header += ["ends_q", "own_view"]
     with_allocator = any(item.get("allocator") for item in summaries)
     if with_allocator:  # two columns only when the allocator test was asked for
         header = [*header, "reserved after load GiB", "max reserved GiB"]
@@ -902,6 +1125,11 @@ def matrix_table(summaries: list[dict[str, Any]]) -> list[str]:
             kept, dropped = item.get("mean_evidence_items_kept"), item.get("mean_evidence_items_dropped")
             effective = item.get("mean_evidence_chars_effective")
             cells += ["-" if kept is None or dropped is None else f"{kept:.1f}/{dropped:.1f}", "-" if effective is None else f"{effective:.0f}"]
+        if with_style:
+            look = item.get("style") or {}
+            ends = look.get("ends_with_question")
+            cells += ["-" if not ends or not ends["of"] else f"{ends['true']}/{ends['of']}",
+                      "-" if look.get("mean_own_view_markers") is None else f"{look['mean_own_view_markers']:.2f}"]
         if with_allocator:
             found = item.get("allocator") or {}
             cells += ["-" if found.get(name) is None else f"{found[name] / gpu.GIB:.1f}"
@@ -924,6 +1152,15 @@ def _write_matrix_results(base: Path, launch_id: str, payload: dict[str, Any]) -
 
 
 def _matrix_summary_lines(args: argparse.Namespace, model: ModelOverride | None, conditions: tuple[Condition, ...]) -> list[str]:
+    if conditions and conditions[0].family == "C":
+        return [
+            *_summary_lines(args, model),
+            f"COMPOSE MATRIX: {len(conditions)} conditions x {args.repeats} subjects = {len(conditions) * args.repeats} fresh subjects "
+            f"(cap {MATRIX_MAX_SUBJECTS}), sequential, the PRODUCTION chat path (prompt_composition.mode + a lab header variant): "
+            + ", ".join(f"{c.id}={c.description}" for c in conditions),
+            "a non-legacy mode enables conversation_trace in the throwaway subject (one-way V11, harmless there); "
+            "results hold numbers and labels only",
+        ]
     return [
         *_summary_lines(args, model),
         f"MATRIX: {len(conditions)} conditions x {args.repeats} subjects = {len(conditions) * args.repeats} fresh subjects "
@@ -942,7 +1179,8 @@ def _matrix(
     chosen = resolve_conditions(getattr(args, "matrix_conditions", None)) if conditions is None else conditions
     check_conditions(chosen, args.repeats)
     args = argparse.Namespace(**vars(args))
-    args.bare_chat = True  # the matrix IS the bare chat with restores
+    compose = bool(chosen) and chosen[0].family == "C"  # the compose family runs the production path, no bare chat
+    args.bare_chat = not compose  # the X matrix IS the bare chat with restores
     if args.temperature is None:
         args.temperature = 0.0  # greedy unless the Human asked for a temperature
     base = Path(args.base)
@@ -975,6 +1213,7 @@ def _matrix(
         return {
             "kind": "observations", "verdict": None, "fixture_only": fixture, "launch": launch_id, "matrix": True,
             "requested": {"repeats": args.repeats, "turns": args.turns, "script": getattr(args, "script", "short") or "short",
+                          "family": "C" if compose else "X",
                           "conditions": [c.id for c in chosen],
                           "subjects_planned": len(chosen) * args.repeats, "record_model_calls": bool(args.record_model_calls)},
             "generation": {"temperature_requested": args.temperature, "temperature_zero_means_greedy": True,
@@ -996,6 +1235,8 @@ def _matrix(
             subject_args.state_block_max_bytes = condition.state_block_max_bytes
             subject_args.evidence_top_k = condition.evidence_top_k
             subject_args.evidence_item_max_chars = condition.evidence_item_max_chars
+            subject_args.composition_mode = condition.composition_mode
+            subject_args.header_variant = condition.header_variant
             print(f"--- condition {condition.id}: {condition.description} ---")
             for ordinal in range(1, args.repeats + 1):
                 started += 1
@@ -1124,6 +1365,17 @@ def _smoke(
             "turns_bare": sum(run.get("bare_chat", {}).get("turns_bare", 0) for run in runs),
             "turns_passed_through": sum(run.get("bare_chat", {}).get("turns_passed_through", 0) for run in runs),
         },
+        "composition": {
+            "requested_mode": getattr(args, "composition_mode", None),
+            "config_modes": sorted({str(run["composition"]["config_mode"]) for run in runs if run.get("composition")}),
+            "conversation_trace_enabled": bool(runs) and all(run.get("composition", {}).get("conversation_trace_enabled") is True for run in runs),
+            "turns_via_messages": sum(run.get("composition", {}).get("turns_via_messages", 0) for run in runs),
+        },
+        "header_variant": {
+            "preset": header_variant.check_preset(getattr(args, "header_variant", None)),
+            "added_chars": header_variant.added_chars(header_variant.check_preset(getattr(args, "header_variant", None))),
+            "turns_applied": sum(run.get("header_variant", {}).get("turns_applied", 0) for run in runs),
+        },
         "runs": runs,
         "completed_runs": len(completed),
         "stopped": stopped,
@@ -1196,6 +1448,14 @@ def parser() -> argparse.ArgumentParser:
                      help="lab diagnostics: run the fixed condition matrix X0..X8 (bare + restores) in ONE launch, "
                           f"--repeats subjects each; total subjects <= {MATRIX_MAX_SUBJECTS}; greedy unless --temperature; "
                           "needs --record-model-calls; estimated 2.5-4.5 h for 45 subjects (assumption, not measured)")
+    top.add_argument("--composition-mode", choices=list(COMPOSITION_MODES), default=None,
+                     help="lab: the PRODUCTION prompt_composition.mode of the throwaway subject (legacy | chat_roles | chat_roles_split; "
+                          "default: the repository config).  A non-legacy mode enables conversation_trace automatically; the subject runs "
+                          "the real production main_loop path (not the lab adapters); not with --bare-chat / --chat-roles; single runs only "
+                          "(the compose matrix C0..C5 sets it per condition)")
+    top.add_argument("--header-variant", choices=list(header_variant.PRESET_NAMES), default=None,
+                     help="lab: append a named reply-style preset (English lines) to the SYSTEM header text before the model call "
+                          "(none | no-forced-question | own-view | both; default none; needs --record-model-calls; single runs only)")
     top.add_argument("--chat-roles", action="store_true",
                      help="lab diagnostics: send the recent conversation as real chat roles (needs --conversation-trace and --record-model-calls)")
     top.add_argument("--alloc-conf", metavar="VALUE",
@@ -1223,4 +1483,4 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-__all__ = ["LONG_MAX_TURNS", "LONG_TURNS", "LYRICAL_MARKERS", "OPTION_PHRASES", "SCRIPTS", "TURNS", "lyrical_marker_hits", "script_turns", "aggregate", "main", "observe_option_naming", "observe_reply", "run"]
+__all__ = ["COMPOSE_CONDITIONS", "LONG_MAX_TURNS", "LONG_TURNS", "LYRICAL_MARKERS", "OPTION_PHRASES", "PERSONAL_LABELS", "PERSONAL_TURNS", "SCRIPTS", "TURNS", "lyrical_marker_hits", "script_turns", "aggregate", "main", "observe_option_naming", "observe_reply", "run"]

@@ -124,4 +124,4 @@ def test_the_short_scripted_flow_keeps_its_labels_and_gains_only_the_persona_num
     top = json.loads(path.read_text(encoding="utf-8"))
     turns = top["runs"][0]["turns"]
     assert [t["label"] for t in turns] == [label for label, _ in smoke.TURNS]
-    assert set(turns[0]) == SHORT_KEYS | {"lyrical_marker_hits"}
+    assert set(turns[0]) == SHORT_KEYS | {"lyrical_marker_hits", "header_variant", "style"}

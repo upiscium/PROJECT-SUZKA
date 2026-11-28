@@ -20,6 +20,7 @@ from typing import Any
 
 from experiments.r20 import bridge, guards
 from experiments.r20.control import ControlError, ControlServer
+from experiments.r20.header_variant import PRESET_NAMES
 from experiments.r20.guards import GuardRefusal
 from experiments.r20.launch import check_launch_record
 from experiments.r20.measure import GpuSampler
@@ -78,6 +79,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--evidence-item-max-chars", type=int)
     # Lab allocator test, OPT-IN (REAL path only): reserved/free readings after the load and after every call;
     # after-load / per-turn also call torch.cuda.empty_cache().  Absent: nothing is imported or installed.
+    # Lab reply-style header variant, OPT-IN (a named preset; the lines are appended to the system header text).
+    parser.add_argument("--header-variant", choices=list(PRESET_NAMES), default="none")
     parser.add_argument("--empty-cache", choices=["none", "after-load", "per-turn"])
     return parser.parse_args(argv)
 
@@ -162,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
         print("serve refused: EVIDENCE_LIMIT_NEEDS_BARE_RESTORE", file=sys.stderr)  # the smoke refuses this earlier
         return 2
     caps.update(evidence)
+    header_variant = str(args.header_variant)
+    if header_variant != "none" and (chat_roles or bare_chat):
+        print("serve refused: HEADER_VARIANT_WITH_ADAPTER", file=sys.stderr)  # the smoke refuses this earlier
+        return 2
     if bare_chat:
         # Lab diagnostics only (`bare_chat_adapter`): inside the recorder, like the chat-role adapter.
         from experiments.r20.bare_chat_adapter import BareChatAdapter, wrap_loader as wrap_bare_loader
@@ -176,6 +183,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if mode is ProviderMode.REAL:
             app_server.load_model_provider = wrap_adapter_loader(app_server.load_model_provider)
+    if header_variant != "none" and mode is ProviderMode.REAL:
+        # Lab reply-style test only (`header_variant`): inside the recorder, so the recorder reports what was added.
+        from experiments.r20.header_variant import wrap_loader as wrap_header_loader
+        from suzka.api import server as app_server
+
+        app_server.load_model_provider = wrap_header_loader(app_server.load_model_provider, header_variant)
     if record:
         # Lab diagnostics only (``recording_provider``): raw prompts / outputs go to <run dir>/private (0700, 0600 file).
         from experiments.r20 import artifacts
@@ -197,6 +210,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     app = create_app(settings)
     if provider is not None:
+        if header_variant != "none":
+            from experiments.r20.header_variant import HeaderVariantProvider
+
+            provider = HeaderVariantProvider(provider, header_variant)
         if chat_roles:
             provider = ChatRoleAdapter(provider)
         if bare_chat:

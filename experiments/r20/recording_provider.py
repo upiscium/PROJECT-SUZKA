@@ -19,7 +19,7 @@ name the app's lifespan calls (so every rebuilt cycle gets a wrapper again).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import json
 import os
 from pathlib import Path
@@ -74,7 +74,7 @@ def _append(path: Path, row: dict[str, Any]) -> None:
 class RecordingProvider:
     """Delegates everything to ``inner``; ``generate`` / ``generate_chat`` also record one row.
 
-    ``generate_chat`` exists on the wrapper only when the inner provider has it (the app probes it).
+    ``generate_chat`` and ``generate_messages`` exist on the wrapper only when the inner provider has them (the app probes them).
     """
 
     def __init__(self, inner: Any, private_dir: Path) -> None:
@@ -87,7 +87,11 @@ class RecordingProvider:
         if name in {"_inner", "_path", "_lock", "_sequence"}:
             raise AttributeError(name)
         target = getattr(self._inner, name)  # AttributeError when the inner has none: callers probe with getattr
-        return self._generate_chat if name == "generate_chat" else target
+        if name == "generate_chat":
+            return self._generate_chat
+        if name == "generate_messages":
+            return self._generate_messages
+        return target
 
     def _record(self, row: dict[str, Any], call: Callable[[], Any]) -> str:
         sampling = _sampling_of(self._inner)  # read per call: the inner may be reconfigured
@@ -121,6 +125,14 @@ class RecordingProvider:
             lambda: self._inner.generate_chat(system_text, user_text),
         )
 
+    def _generate_messages(self, messages: Sequence[Mapping[str, str]]) -> str:
+        # the production chat modes (chat_roles, chat_roles_split) send a message list: record it like the others
+        copy = [{"role": str(item["role"]), "content": str(item["content"])} for item in messages]
+        return self._record(
+            {"method": "generate_messages", "messages": copy},
+            lambda: self._inner.generate_messages(messages),
+        )
+
 
 def wrap_loader(loader: Callable[..., Any], private_dir: Path) -> Callable[..., Any]:
     """A drop-in for ``load_model_provider``: every provider it builds is wrapped."""
@@ -150,7 +162,19 @@ def _count_block(text: str, heading: str) -> int:
     return sum(1 for line in block if line.startswith("- ") and line.strip() != "- none")
 
 
+def _message_texts(row: dict[str, Any]) -> tuple[str, str]:
+    """(system text, the other messages joined) of a recorded ``generate_messages`` call."""
+
+    messages = [item for item in row.get("messages", []) if isinstance(item, dict)]
+    system = "\n".join(str(item.get("content", "")) for item in messages if item.get("role") == "system")
+    rest = "\n".join(str(item.get("content", "")) for item in messages if item.get("role") != "system")
+    return system, rest
+
+
 def model_input_text(row: dict[str, Any]) -> str:
+    if row.get("method") == "generate_messages":
+        system, rest = _message_texts(row)
+        return f"{system}\n{rest}"
     if row.get("method") == "generate_chat":
         return f"{row.get('system_text', '')}\n{row.get('user_text', '')}"
     return str(row.get("prompt", ""))
@@ -171,15 +195,19 @@ def assembly_numbers(
     preceding turn's request / the first 20 characters of its reply against the model input.
     """
 
-    chat = row.get("method") == "generate_chat"
-    system = str(row.get("system_text", "")) if chat else ""
-    user = str(row.get("user_text", "")) if chat else str(row.get("prompt", ""))
+    many = row.get("method") == "generate_messages"
+    chat = row.get("method") == "generate_chat" or many
+    if many:
+        system, user = _message_texts(row)
+    else:
+        system = str(row.get("system_text", "")) if chat else ""
+        user = str(row.get("user_text", "")) if chat else str(row.get("prompt", ""))
     text = f"{system}\n{user}" if chat else user
     found: dict[str, Any] = {
         "kind": "observed",
         "method": row.get("method"),
-        "messages": 2 if chat else 1,
-        "prior_turn_messages": 0,
+        "messages": len(row.get("messages", [])) if many else 2 if chat else 1,
+        "prior_turn_messages": max(0, len(row.get("messages", [])) - 2) if many else 0,
         "system_chars": len(system),
         "user_chars": len(user),
         "prompt_chars": len(system) + len(user),
