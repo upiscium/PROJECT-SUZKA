@@ -124,11 +124,24 @@ class ModelOverride:
 
 # The ONLY config keys a lab caller may override beyond the model section (an allow-list, never a
 # free-form mapping).  Every other value of the section stays the repository default.
-ALLOWED_CONFIG_OVERRIDES: dict[str, type] = {"conversation_trace.enabled": bool}
+ALLOWED_CONFIG_OVERRIDES: dict[str, type] = {
+    "conversation_trace.enabled": bool,
+    "prompt_composition.mode": str,
+    "prompt_composition.history_window": int,
+}
+COMPOSITION_MODES = ("legacy", "chat_roles", "chat_roles_split")  # mirrors PromptCompositionSettings.mode
+COMPOSITION_HISTORY_WINDOW_RANGE = (0, 64)  # mirrors PromptCompositionSettings.history_window
+# The production validator requires history_window <= conversation_trace.max_items_per_context (schema default 20).
+TRACE_MAX_ITEMS_PER_CONTEXT = 20
 
 
 def validate_config_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The overrides as a plain dict; any key outside the allow-list or any wrong type is refused."""
+    """The overrides as a plain dict; any key outside the allow-list or any wrong type / value is refused.
+
+    A non-legacy ``prompt_composition.mode`` needs ``conversation_trace.enabled``: the lab sets it automatically
+    (a throwaway subject; the one-way V10 -> V11 move is harmless there); an explicit ``False`` is refused.
+    Everything is checked here, before any subject is created.
+    """
 
     checked: dict[str, Any] = {}
     for key, value in (overrides or {}).items():
@@ -137,7 +150,22 @@ def validate_config_overrides(overrides: Mapping[str, Any] | None) -> dict[str, 
             raise GuardRefusal("CONFIG_OVERRIDE_NOT_ALLOWED", str(key))
         if type(value) is not wanted:
             raise GuardRefusal("CONFIG_OVERRIDE_TYPE", str(key))
+        if key == "prompt_composition.mode" and value not in COMPOSITION_MODES:
+            raise GuardRefusal("CONFIG_OVERRIDE_VALUE", f"{key}: one of {', '.join(COMPOSITION_MODES)}")
+        if key == "prompt_composition.history_window":
+            low, high = COMPOSITION_HISTORY_WINDOW_RANGE
+            if not low <= value <= high:
+                raise GuardRefusal("CONFIG_OVERRIDE_VALUE", f"{key}: {low}..{high}")
         checked[key] = value
+    if checked.get("prompt_composition.mode", "legacy") != "legacy":
+        if checked.setdefault("conversation_trace.enabled", True) is not True:
+            raise GuardRefusal("CONFIG_OVERRIDE_TRACE_REQUIRED", "a non-legacy prompt_composition.mode needs conversation_trace.enabled")
+        window = checked.get("prompt_composition.history_window")
+        if window is not None and window > TRACE_MAX_ITEMS_PER_CONTEXT:
+            raise GuardRefusal(
+                "CONFIG_OVERRIDE_VALUE",
+                f"prompt_composition.history_window: at most {TRACE_MAX_ITEMS_PER_CONTEXT} with a non-legacy mode",
+            )
     return checked
 
 
@@ -206,6 +234,7 @@ def package_versions() -> dict[str, str | None]:
 
 __all__ = [
     "ALLOWED_CONFIG_OVERRIDES",
+    "COMPOSITION_MODES",
     "apply_config_overrides",
     "validate_config_overrides",
     "PROVIDERS",

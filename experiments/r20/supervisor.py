@@ -24,6 +24,7 @@ from experiments.r20.alloc_probe import ALLOC_CONF_ENV, check_alloc_conf, check_
 from experiments.r20.control import send
 from experiments.r20.factory import GenesisSubject, Tier
 from experiments.r20.guards import GuardRefusal
+from experiments.r20.header_variant import check_preset
 from experiments.r20.launch import HumanLaunch, write_launch_record
 from experiments.r20.provider import ApprovalActor, ProviderMode, check_modes
 
@@ -150,6 +151,7 @@ class ChildProcess:
         evidence_top_k: int | None = None,
         evidence_item_max_chars: int | None = None,
         alloc_conf: str | None = None,
+        header_variant: str | None = None,
         empty_cache: str | None = None,
     ) -> ChildProcess:
         check_modes(provider, actor, human_launch=False)  # before any child exists
@@ -180,6 +182,8 @@ class ChildProcess:
         check_alloc_conf(alloc_conf)  # before any child exists
         if empty_cache is not None:  # lab allocator test, opt-in: the command is unchanged without it
             command += ["--empty-cache", check_empty_cache(empty_cache)]
+        if header_variant not in (None, "none"):  # lab reply-style test, opt-in: the command is unchanged without it
+            command += ["--header-variant", check_preset(header_variant)]
         if provider_config is not None:
             subject.provider_config.write_text(json.dumps(provider_config), encoding="utf-8")
             os.chmod(subject.provider_config, 0o600)
@@ -220,6 +224,7 @@ class ChildProcess:
         evidence_top_k: int | None = None,
         evidence_item_max_chars: int | None = None,
         alloc_conf: str | None = None,
+        header_variant: str | None = None,
         empty_cache: str | None = None,
     ) -> ChildProcess:
         """The ONLY way a real-model child starts: it needs the attestation of THIS
@@ -262,6 +267,8 @@ class ChildProcess:
         check_alloc_conf(alloc_conf)  # before any child exists
         if empty_cache is not None:  # lab allocator test, opt-in: the command is unchanged without it
             command += ["--empty-cache", check_empty_cache(empty_cache)]
+        if header_variant not in (None, "none"):  # lab reply-style test, opt-in: the command is unchanged without it
+            command += ["--header-variant", check_preset(header_variant)]
         child_home(subject).mkdir(mode=0o700, exist_ok=True)
         log = open(log_path or subject.run_dir / "serve.log", "ab")
         try:
