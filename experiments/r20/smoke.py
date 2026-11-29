@@ -27,16 +27,20 @@ Diagnostic options (all observation only, all default off / unchanged):
 * REPLY-STYLE measurement (lab; observation labels only, no verdict): ``--script personal`` is a fixed 13-turn Japanese script
   (``PERSONAL_TURNS``: the user SHARES things about themselves as statements in share_1..share_10, two neutral follow-ups,
   then a closing turn 'おやすみなさい。').  Every turn of every mode and script records ``style`` labels (``style_labels``:
-  ``ends_with_question``, ``contains_question``, ``own_view_markers``, ``ack_only_proxy``, and ``closes_without_question``
+  ``ends_with_question``, ``contains_question``, ``own_view_markers``, ``ack_only_proxy``, ``starts_with_ack``, and ``closes_without_question``
   on the closing turn); the aggregates give the question-ending rate, the mean own-view marker count and the mean chars.
   ``--composition-mode legacy|chat_roles|chat_roles_split`` sets the PRODUCTION ``prompt_composition.mode`` of the
   throwaway subject (the subject runs the real production main_loop path; a non-legacy mode enables ``conversation_trace``
-  automatically); ``--header-variant none|no-forced-question|own-view|both`` appends a named preset (English lines) to the
+  automatically); ``--header-variant none|no-forced-question|own-view|both|merged|merged-plain|both-plain|own-view-plain`` appends a named preset (English lines) to the
   SYSTEM header text before the model call (``header_variant``; needs ``--record-model-calls``).  The matrix family
-  ``--matrix-conditions C0,C1,C2,C3,C4,C5`` (C0 legacy/none, C1 chat_roles_split/none, C2 chat_roles_split/no-forced-question,
-  C3 chat_roles_split/own-view, C4 chat_roles_split/both, C5 legacy/both) runs each as fresh subjects; X and C ids cannot be
+  ``--matrix-conditions C0..C9`` (C0 legacy/none, C1 chat_roles_split/none, C2 chat_roles_split/no-forced-question,
+  C3 chat_roles_split/own-view, C4 chat_roles_split/both, C5 legacy/both, C6 chat_roles_split/merged, C7 chat_roles_split/merged-plain,
+  C8 chat_roles_split/both-plain, C9 chat_roles_split/own-view-plain) runs each as fresh subjects; X and C ids cannot be
   mixed.  Example: ``--matrix --matrix-conditions C0,C1,C2,C3,C4,C5 --script personal --temperature 0.7 --repeats 3 --record-model-calls``
   (18 subjects x 13 turns; ESTIMATED roughly 3-5 minutes per subject, about 1-1.5 hours: an assumption, not a measurement).
+  Round 2: ``--matrix --matrix-conditions C1,C4,C6,C7,C8,C9 --script personal --temperature 0.7 --repeats 5 --record-model-calls`` (30 subjects;
+  ESTIMATED about 1.5-2.5 hours at the same per-subject assumption).  The C table adds "lyric hits" (mean lyrical-marker hits per
+  reply) and "starts_ack" (true/of over non-closing turns: the reply begins with a short acknowledgement).
 * ``--repeats N`` (1..5) runs N sequential FRESH subjects with the same turn script under ONE Human
   attestation.  The GPU free check runs before every subject; the loop stops at the first refusal
   or non-completed run and the completed runs are reported.  The results file lists every run and a
@@ -293,6 +297,7 @@ def _style_summary(every: list[dict[str, Any]], not_closing: list[dict[str, Any]
         "ends_with_question": rate(not_closing, "ends_with_question"),
         "contains_question": rate(not_closing, "contains_question"),
         "ack_only_proxy": rate(not_closing, "ack_only_proxy"),
+        "starts_with_ack": rate(not_closing, "starts_with_ack"),
         "mean_own_view_markers": mean(not_closing, "own_view_markers"),
         "closes_without_question": rate(closings, "closes_without_question") if closings else None,
     }
@@ -804,7 +809,7 @@ class Condition:
     state_block_max_bytes: int | None = None
     evidence_top_k: int | None = None  # per-item evidence limits (lab; both set by the ``:e<K>x<C>`` suffix)
     evidence_item_max_chars: int | None = None
-    # The COMPOSE family (C0..C5): fresh subjects on the PRODUCTION composition (``prompt_composition.mode``) with a header
+    # The COMPOSE family (C0..C9): fresh subjects on the PRODUCTION composition (``prompt_composition.mode``) with a header
     # variant preset; no bare chat.  ``None`` for the X family.
     composition_mode: str | None = None
     header_variant: str = "none"
@@ -839,6 +844,10 @@ EXTRA_CONDITIONS: tuple[Condition, ...] = (
 #   C3  chat_roles_split        own-view
 #   C4  chat_roles_split        both
 #   C5  legacy                  both
+#   C6  chat_roles_split        merged
+#   C7  chat_roles_split        merged-plain
+#   C8  chat_roles_split        both-plain
+#   C9  chat_roles_split        own-view-plain
 # Each condition = fresh subjects, the real production main_loop path (conversation_trace is enabled automatically for a
 # non-legacy mode; legacy C0 / C5 run with the repository default, trace off).
 COMPOSE_CONDITIONS: tuple[Condition, ...] = tuple(
@@ -846,6 +855,8 @@ COMPOSE_CONDITIONS: tuple[Condition, ...] = tuple(
     for name, mode, variant in (
         ("C0", "legacy", "none"), ("C1", "chat_roles_split", "none"), ("C2", "chat_roles_split", "no-forced-question"),
         ("C3", "chat_roles_split", "own-view"), ("C4", "chat_roles_split", "both"), ("C5", "legacy", "both"),
+        ("C6", "chat_roles_split", "merged"), ("C7", "chat_roles_split", "merged-plain"),
+        ("C8", "chat_roles_split", "both-plain"), ("C9", "chat_roles_split", "own-view-plain"),
     )
 )
 
@@ -926,7 +937,7 @@ def resolve_conditions(text: str | None) -> tuple[Condition, ...]:
     if families == {"C"}:
         for spec in specs:
             if spec not in compose:  # no input-cap suffixes on the compose family
-                raise GuardRefusal("MATRIX_CONDITIONS_INVALID", f"unknown compose condition id: {spec!r} (C0..C5, no suffixes)")
+                raise GuardRefusal("MATRIX_CONDITIONS_INVALID", f"unknown compose condition id: {spec!r} (C0..C9, no suffixes)")
         conditions = tuple(compose[spec] for spec in specs)
         if len({condition.id for condition in conditions}) != len(conditions):
             raise GuardRefusal("MATRIX_CONDITIONS_INVALID", "empty or duplicate condition id")
@@ -1075,16 +1086,19 @@ def compose_table(summaries: list[dict[str, Any]]) -> list[str]:
     """The COMPOSE-family table (rows = conditions), observed numbers only: ``ends_q`` is true/of over the non-closing
     turns, ``own_view`` the mean own-view marker count per non-closing reply, ``closes w/o q`` true/of closing turns."""
 
-    rows = [["cond", "what", "done", "ends_q", "own_view", "mean chars", "closes w/o q", "min free GiB"]]
+    rows = [["cond", "what", "done", "ends_q", "own_view", "lyric hits", "starts_ack", "mean chars", "closes w/o q", "min free GiB"]]
     for item in summaries:
         look = item.get("style") or {}
         ends, closes = look.get("ends_with_question"), look.get("closes_without_question")
+        ack = look.get("starts_with_ack")
         persona = item.get("persona") or {}
         free = "-" if item["min_free_bytes"] is None else f"{item['min_free_bytes'] / gpu.GIB:.1f}"
         rows.append([
             item["id"], item["description"], f"{item['completed_runs']}/{item['subjects_planned']}",
             "-" if not ends or not ends["of"] else f"{ends['true']}/{ends['of']} ({ends['true'] / ends['of']:.2f})",
             "-" if look.get("mean_own_view_markers") is None else f"{look['mean_own_view_markers']:.2f}",
+            "-" if persona.get("mean_lyrical_marker_hits") is None else f"{persona['mean_lyrical_marker_hits']:.2f}",
+            "-" if not ack or not ack["of"] else f"{ack['true']}/{ack['of']} ({ack['true'] / ack['of']:.2f})",
             "-" if persona.get("mean_response_chars") is None else f"{persona['mean_response_chars']:.0f}",
             "-" if not closes else f"{closes['true']}/{closes['of']}", free,
         ])
@@ -1452,7 +1466,7 @@ def parser() -> argparse.ArgumentParser:
                      help="lab: the PRODUCTION prompt_composition.mode of the throwaway subject (legacy | chat_roles | chat_roles_split; "
                           "default: the repository config).  A non-legacy mode enables conversation_trace automatically; the subject runs "
                           "the real production main_loop path (not the lab adapters); not with --bare-chat / --chat-roles; single runs only "
-                          "(the compose matrix C0..C5 sets it per condition)")
+                          "(the compose matrix C0..C9 sets it per condition)")
     top.add_argument("--header-variant", choices=list(header_variant.PRESET_NAMES), default=None,
                      help="lab: append a named reply-style preset (English lines) to the SYSTEM header text before the model call "
                           "(none | no-forced-question | own-view | both; default none; needs --record-model-calls; single runs only)")
