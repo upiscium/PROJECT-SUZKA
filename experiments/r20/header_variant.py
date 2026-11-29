@@ -32,11 +32,20 @@ OWN_VIEW = (
     "Do not only acknowledge what the user says. When it fits, offer your own view, a related thought, "
     "or a short observation of your own."
 )
+MERGED = (
+    "Respond with your own view or observation, not just an acknowledgement of what the user said. Do not end every "
+    "reply with a question: ask one only when you genuinely need an answer; otherwise finish with a statement."
+)
+PLAIN = " Keep the tone plain and conversational; avoid poetic or lyrical phrasing."  # appended to the LAST line of a preset
 PRESETS: dict[str, tuple[str, ...]] = {
     "none": (),
     "no-forced-question": (NO_FORCED_QUESTION,),
     "own-view": (OWN_VIEW,),
     "both": (NO_FORCED_QUESTION, OWN_VIEW),
+    "merged": (MERGED,),
+    "merged-plain": (MERGED + PLAIN,),
+    "both-plain": (NO_FORCED_QUESTION, OWN_VIEW + PLAIN),
+    "own-view-plain": (OWN_VIEW + PLAIN,),
 }
 PRESET_NAMES = tuple(PRESETS)
 RECORD_KEY = "header_variant"

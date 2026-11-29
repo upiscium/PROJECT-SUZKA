@@ -1,4 +1,4 @@
-"""Production composition mode, reply-style labels, header variants and the C0..C5 compose matrix of the smoke
+"""Production composition mode, reply-style labels, header variants and the C0..C9 compose matrix of the smoke
 (observation only, lab only).  No model, no GPU: the scripted fixture provider and fake providers."""
 
 from __future__ import annotations
@@ -197,7 +197,9 @@ class FakeChat:
 
 
 def test_the_presets_are_the_named_allow_list() -> None:
-    assert header_variant.PRESET_NAMES == ("none", "no-forced-question", "own-view", "both")
+    assert header_variant.PRESET_NAMES == (
+        "none", "no-forced-question", "own-view", "both", "merged", "merged-plain", "both-plain", "own-view-plain",
+    )
     assert header_variant.PRESETS["none"] == ()
     assert header_variant.PRESETS["both"] == (header_variant.NO_FORCED_QUESTION, header_variant.OWN_VIEW)
     assert header_variant.NO_FORCED_QUESTION == (
@@ -312,6 +314,8 @@ def test_the_compose_condition_table() -> None:
     assert table == [
         ("C0", "legacy", "none"), ("C1", "chat_roles_split", "none"), ("C2", "chat_roles_split", "no-forced-question"),
         ("C3", "chat_roles_split", "own-view"), ("C4", "chat_roles_split", "both"), ("C5", "legacy", "both"),
+        ("C6", "chat_roles_split", "merged"), ("C7", "chat_roles_split", "merged-plain"),
+        ("C8", "chat_roles_split", "both-plain"), ("C9", "chat_roles_split", "own-view-plain"),
     ]
     assert all(c.family == "C" and c.restore is None for c in smoke.COMPOSE_CONDITIONS)
     assert all(c.family == "X" for c in (*smoke.CONDITIONS, *smoke.EXTRA_CONDITIONS))
@@ -324,17 +328,19 @@ def test_c_family_parsing_and_validation() -> None:
     smoke.check_conditions(chosen, 5)
     assert code_of(smoke.resolve_conditions, "C0,X0") == "MATRIX_CONDITIONS_MIXED_FAMILIES"
     assert code_of(smoke.resolve_conditions, "X7,C1") == "MATRIX_CONDITIONS_MIXED_FAMILIES"
-    assert code_of(smoke.resolve_conditions, "C6") == "MATRIX_CONDITIONS_INVALID"
+    assert code_of(smoke.resolve_conditions, "C10") == "MATRIX_CONDITIONS_INVALID"
+    assert [c.id for c in smoke.resolve_conditions("C1,C4,C6,C7,C8,C9")] == ["C1", "C4", "C6", "C7", "C8", "C9"]
     assert code_of(smoke.resolve_conditions, "C1:w4") == "MATRIX_CONDITIONS_INVALID"  # no suffixes
     assert code_of(smoke.resolve_conditions, "C1,C1") == "MATRIX_CONDITIONS_INVALID"
     assert code_of(smoke.resolve_conditions, "C1,") == "MATRIX_CONDITIONS_INVALID"
     mixed = (smoke.COMPOSE_CONDITIONS[0], smoke.CONDITIONS[0])
     assert code_of(smoke.check_conditions, mixed, 1) == "MATRIX_CONDITIONS_MIXED_FAMILIES"
-    assert code_of(smoke.check_conditions, smoke.COMPOSE_CONDITIONS, 11) == "MATRIX_TOO_MANY_SUBJECTS"  # 66 > 60
-    smoke.check_conditions(smoke.COMPOSE_CONDITIONS, 10)  # 60 is allowed
-    bad = smoke.Condition("C9", "x", None, composition_mode="legacy", header_variant="free")
+    assert code_of(smoke.check_conditions, smoke.COMPOSE_CONDITIONS, 7) == "MATRIX_TOO_MANY_SUBJECTS"  # 70 > 60
+    smoke.check_conditions(smoke.COMPOSE_CONDITIONS, 6)  # 60 is allowed
+    smoke.check_conditions(smoke.COMPOSE_CONDITIONS, 5)  # all ten ids x the repeat cap 5 = 50
+    bad = smoke.Condition("C99", "x", None, composition_mode="legacy", header_variant="free")
     assert code_of(smoke.check_conditions, (bad,), 1) == "MATRIX_CONDITIONS_INVALID"
-    assert code_of(smoke.check_conditions, (smoke.Condition("C9", "x", "header", composition_mode="legacy"),), 1) == (
+    assert code_of(smoke.check_conditions, (smoke.Condition("C99", "x", "header", composition_mode="legacy"),), 1) == (
         "MATRIX_CONDITIONS_INVALID"
     )
 
@@ -347,17 +353,18 @@ def test_the_x_family_is_unchanged_by_the_new_fields() -> None:
 def test_the_compose_table_columns() -> None:
     summaries = [
         {"id": "C1", "family": "C", "description": "chat_roles_split / header none", "completed_runs": 3, "subjects_planned": 3,
-         "min_free_bytes": 5 * 1024**3, "persona": {"mean_response_chars": 123.4},
-         "style": {"ends_with_question": {"true": 21, "of": 36}, "mean_own_view_markers": 0.5,
+         "min_free_bytes": 5 * 1024**3, "persona": {"mean_response_chars": 123.4, "mean_lyrical_marker_hits": 1.25},
+         "style": {"ends_with_question": {"true": 21, "of": 36}, "starts_with_ack": {"true": 9, "of": 36}, "mean_own_view_markers": 0.5,
                    "closes_without_question": {"true": 2, "of": 3}}},
         {"id": "C2", "family": "C", "description": "x", "completed_runs": 0, "subjects_planned": 3, "min_free_bytes": None,
          "persona": {}, "style": None},
     ]
     lines = smoke.matrix_table(summaries)
     assert lines[0].split()[:3] == ["cond", "what", "done"] and "ends_q" in lines[0] and "own_view" in lines[0]
-    assert "closes w/o q" in lines[0] and "min free GiB" in lines[0] and "mean chars" in lines[0]
+    assert "closes w/o q" in lines[0] and "lyric hits" in lines[0] and "starts_ack" in lines[0] and "min free GiB" in lines[0] and "mean chars" in lines[0]
     assert "21/36 (0.58)" in lines[1] and "0.50" in lines[1] and "123" in lines[1] and "2/3" in lines[1] and "5.0" in lines[1]
-    assert lines[2].split()[-5:] == ["-", "-", "-", "-", "-"]
+    assert "1.25" in lines[1] and "9/36 (0.25)" in lines[1]
+    assert lines[2].split()[-7:] == ["-"] * 7
 
 
 # ------------------------------------------------------------------ scripted end to end
@@ -433,3 +440,109 @@ def test_a_single_scripted_run_records_the_composition_and_the_header_variant(
     assert top["conversation_trace"]["requested"] is False and top["conversation_trace"]["config_applied"] is True
     assert top["aggregate"]["per_label"]["share_1"]["style"]["n"] == 1
     assert top["aggregate"]["persona"]["style"]["turns"] == 3
+
+
+# ------------------------------------------------------------------ round 2: presets C6..C9 and starts_with_ack
+
+PLAIN_LINE = " Keep the tone plain and conversational; avoid poetic or lyrical phrasing."
+MERGED_LINE = (
+    "Respond with your own view or observation, not just an acknowledgement of what the user said. Do not end every reply "
+    "with a question: ask one only when you genuinely need an answer; otherwise finish with a statement."
+)
+
+
+def test_round_two_preset_text_is_pinned_exactly_and_the_old_presets_are_unchanged() -> None:
+    presets = header_variant.PRESETS
+    assert presets["merged"] == (MERGED_LINE,)
+    assert presets["merged-plain"] == (MERGED_LINE + PLAIN_LINE,)
+    assert presets["both-plain"] == (header_variant.NO_FORCED_QUESTION, header_variant.OWN_VIEW + PLAIN_LINE)
+    assert presets["own-view-plain"] == (header_variant.OWN_VIEW + PLAIN_LINE,)
+    assert presets["both"] == (header_variant.NO_FORCED_QUESTION, header_variant.OWN_VIEW)
+    assert presets["own-view"] == (header_variant.OWN_VIEW,) and presets["none"] == ()
+    assert header_variant.added_text("merged-plain") == "\n" + MERGED_LINE + PLAIN_LINE
+    for name in ("merged", "merged-plain", "both-plain", "own-view-plain"):
+        assert header_variant.check_preset(name) == name
+
+
+def test_the_header_variant_flag_accepts_the_new_presets() -> None:
+    for name in ("merged", "merged-plain", "both-plain", "own-view-plain"):
+        assert smoke.parser().parse_args(["--base", "x", "--header-variant", name]).header_variant == name
+    with pytest.raises(SystemExit):
+        smoke.parser().parse_args(["--base", "x", "--header-variant", "merged-poetic"])
+
+
+def test_the_new_preset_reaches_the_messages_path() -> None:
+    inner = FakeChat()
+    wrapper = header_variant.HeaderVariantProvider(inner, "own-view-plain")
+    wrapper.generate_messages([{"role": "system", "content": "SYS"}, {"role": "user", "content": "u"}])
+    assert inner.calls[-1][1][0]["content"] == "SYS\n" + header_variant.OWN_VIEW + PLAIN_LINE
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "そうなんですね。散歩は楽しそうです。",
+        "なるほど、面白い話ですね。",
+        "いいですね。",
+        "「そうですね」と思いました。",  # a leading bracket is skipped
+        "それは素敵ですね。",
+        "それは楽しそうですね。",
+        "了解です。",
+    ],
+)
+def test_starts_with_ack_positives(text: str) -> None:
+    assert style_labels.starts_with_ack(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "私は川沿いの散歩が好きです。",
+        "そうなんです、私もよく歩きます。",  # trap: そうなんです (no ね) is not a listed acknowledgement
+        "いい天気ですね。",  # trap: starts with いい but not いいですね
+        "いいえ、違います。",
+        "川沿いの散歩はいいですね。",  # an ack-like phrase, but NOT at the start
+        "散歩について私は、なるほど面白いと思います。",  # trap: なるほど later in the reply
+        "それは私も同じです。",  # それは without ですね
+        "それはあなたの趣味についてとても長い話で聞いていてとても楽しいですね。",  # ですね beyond the first 20 chars
+        "",
+        "   ",
+    ],
+)
+def test_starts_with_ack_negatives_and_traps(text: str) -> None:
+    assert style_labels.starts_with_ack(text) is False
+
+
+def test_starts_with_ack_is_in_the_style_row() -> None:
+    assert style_labels.observe_style("share_1", "なるほど。私は好きです。")["starts_with_ack"] is True
+    assert style_labels.observe_style("share_2", "私は好きです。")["starts_with_ack"] is False
+    assert style_labels.observe_style("closing", "おやすみなさい。")["starts_with_ack"] is False
+    row = style_labels.observe_style("share_1", "なるほど。")
+    assert [key for key, value in row.items() if isinstance(value, str)] == ["kind"]
+
+
+def test_a_reduced_round_two_matrix_runs_end_to_end(r20_base: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = smoke.main(
+        ["--base", str(r20_base), "--scripted", "--matrix", "--record-model-calls", "--repeats", "1", "--script", "personal",
+         "--matrix-conditions", "C1,C6,C7,C8,C9"],
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    (path,) = sorted(r20_base.glob("results-smoke-matrix-*.json"))
+    text = path.read_text(encoding="utf-8")
+    top = json.loads(text)
+    assert top["completed_conditions"] == ["C1", "C6", "C7", "C8", "C9"]
+    by_id = {item["id"]: item for item in top["conditions"]}
+    for name, preset in (("C6", "merged"), ("C7", "merged-plain"), ("C8", "both-plain"), ("C9", "own-view-plain")):
+        item = by_id[name]
+        assert item["composition_mode"] == "chat_roles_split"
+        assert item["header_variant"] == {"preset": preset, "added_chars": header_variant.added_chars(preset)}
+        (run,) = item["runs"]
+        assert run["ended"] == "completed"
+        assert item["style"]["starts_with_ack"]["of"] == 12
+    assert by_id["C1"]["header_variant"]["preset"] == "none"
+    private = read_calls(Path(by_id["C7"]["runs"][0]["model_calls_file"]).parent)
+    assert private and all(PLAIN_LINE.strip() in row["header_variant"]["system_sent"] for row in private)
+    for forbidden in (PLAIN_LINE.strip(), "system_sent", "synthetic fixture answer"):
+        assert forbidden not in text and forbidden not in out
+    assert "starts_ack" in out and "lyric hits" in out and "completed conditions: C1, C6, C7, C8, C9" in out
