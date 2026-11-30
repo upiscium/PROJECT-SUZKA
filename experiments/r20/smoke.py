@@ -1469,7 +1469,7 @@ def parser() -> argparse.ArgumentParser:
                           "(the compose matrix C0..C9 sets it per condition)")
     top.add_argument("--header-variant", choices=list(header_variant.PRESET_NAMES), default=None,
                      help="lab: append a named reply-style preset (English lines) to the SYSTEM header text before the model call "
-                          "(none | no-forced-question | own-view | both; default none; needs --record-model-calls; single runs only)")
+                          "(none | no-forced-question | own-view | both | merged | merged-plain | both-plain | own-view-plain; default none; needs --record-model-calls; single runs only)")
     top.add_argument("--chat-roles", action="store_true",
                      help="lab diagnostics: send the recent conversation as real chat roles (needs --conversation-trace and --record-model-calls)")
     top.add_argument("--alloc-conf", metavar="VALUE",
