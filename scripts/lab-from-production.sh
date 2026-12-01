@@ -152,8 +152,10 @@ if [[ "${R18}" == 1 ]]; then
   sudo -u "${SERVICE_USER}" chmod 700 "${LAB}/${R18_DIR}"
   # From the lab directory: `python -m` puts the working directory first on
   # the path, and the lab holds no suzka package, so the deployed code runs.
-  (cd "${LAB}" && sudo -u "${SERVICE_USER}" env -i "${SERVICE_ENV[@]}" PYTHONPATH="${PROD_ROOT}" \
-    "${PYTHON}" -m suzka.r18.target_init "${LAB}/${R18_TARGET}" >&2)
+  # The lab directory is 0700 and owned by the service user, so the chdir must
+  # happen as that user (`env -C` under sudo), not in the invoking shell.
+  sudo -u "${SERVICE_USER}" env -C "${LAB}" -i "${SERVICE_ENV[@]}" PYTHONPATH="${PROD_ROOT}" \
+    "${PYTHON}" -m suzka.r18.target_init "${LAB}/${R18_TARGET}" >&2
 fi
 
 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null \
