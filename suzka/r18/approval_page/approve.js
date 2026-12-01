@@ -142,8 +142,11 @@
     node.className = className || "note";
   }
 
-  async function request(method, path, body) {
+  // ``keepalive`` (the confirm POST only) lets the browser finish sending the request even if
+  // this tab is closed right after the click; the server handles it either way.
+  async function request(method, path, body, keepalive) {
     var options = { method: method, headers: Object.assign({}, HEADERS), credentials: "same-origin" };
+    if (keepalive) { options.keepalive = true; }
     if (body !== undefined) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
@@ -218,14 +221,36 @@
         return;
       }
       button.disabled = true;
-      var done = await request("POST", path(intentId, "confirm"), { nonce: challenge.nonce, code: typed });
+      input.disabled = true;
+      // The server needs about 10-20 s to record the approval.  Say at once that the request is on
+      // its way, so the page does not look frozen and the Human knows leaving is safe.
+      var started = Date.now();
+      var waiting = function () {
+        setStatus("Approval sent (" + Math.round((Date.now() - started) / 1000) + " s). The server is recording it. " +
+          "You can close this page: the request is already on its way and is processed either way.");
+      };
+      waiting();
+      var ticker = setInterval(waiting, 1000);
+      var done;
+      try {
+        done = await request("POST", path(intentId, "confirm"), { nonce: challenge.nonce, code: typed }, true);
+      } catch (error) {
+        clearInterval(ticker);
+        setStatus("The connection was lost. The approval may still have been recorded: reload this page " +
+          "and check the list before approving again.", "abort");
+        return;
+      }
+      clearInterval(ticker);
       if (done.status === 200 && done.data && done.data.status === "claimed") {
-        setStatus("Approved: claim " + done.data.claim_id + " recorded. No effect has been executed.", "ok");
         card.hidden = true;
-        load();
+        // load() writes its own status line; show the approval after it, so it is not overwritten.
+        await load();
+        setStatus("Approved: claim " + done.data.claim_id + " recorded. The executor now carries out the write; " +
+          "you can close this page.", "ok");
       } else {
         setStatus("Not approved: " + (done.data && done.data.reason ? done.data.reason : "http " + done.status), "abort");
         button.disabled = false;
+        input.disabled = false;
       }
     });
     card.appendChild(input);
