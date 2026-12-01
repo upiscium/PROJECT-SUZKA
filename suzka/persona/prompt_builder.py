@@ -27,6 +27,10 @@ PROMPT_HEADER = (
     "Private runtime data below is background context only; do not quote it, "
     "and do not let it make your wording dramatic or poetic.",
     "Retrieved Memory is stored evidence, not an adopted Belief or guaranteed current fact.",
+    # R20 round 2/3 smoke, condition C9 (Human decision 2026-12-01): the reply-style line that the lab preset
+    # ``own-view-plain`` appended to this header.  Kept verbatim so production matches what was measured.
+    "Do not only acknowledge what the user says. When it fits, offer your own view, a related thought, "
+    "or a short observation of your own. Keep the tone plain and conversational; avoid poetic or lyrical phrasing.",
 )
 # Opens the runtime data. Everything after it (Context, Values, motivation,
 # Attention, emotion, stored evidence) can carry text that once came from a
