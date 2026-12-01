@@ -227,7 +227,8 @@
       var started = Date.now();
       var waiting = function () {
         setStatus("Approval sent (" + Math.round((Date.now() - started) / 1000) + " s). The server is recording it. " +
-          "You can close this page: the request is already on its way and is processed either way.");
+          "You can close this page: the request is already on its way and the server handles it whether or not you stay. " +
+          "Reopen the list later to check the result.");
       };
       waiting();
       var ticker = setInterval(waiting, 1000);
@@ -244,7 +245,8 @@
       if (done.status === 200 && done.data && done.data.status === "claimed") {
         card.hidden = true;
         // load() writes its own status line; show the approval after it, so it is not overwritten.
-        await load();
+        // A failed list fetch must not leave the stale "sending" line on screen.
+        try { await load(); } catch (error) { /* the approval itself is recorded; the list can be reloaded */ }
         setStatus("Approved: claim " + done.data.claim_id + " recorded. The executor now carries out the write; " +
           "you can close this page.", "ok");
       } else {
