@@ -434,3 +434,12 @@ def test_r18_reports_the_real_reason_without_echoing_input_values(tmp_path, caps
     code, out, err, _lab_dir, _prod = _run(tmp_path, capsys, "--r18", api={"host": secret_host})
     assert code == 1 and "r18.enabled needs api.host on loopback" in err
     assert secret_host not in err and "ValidationError" not in err and "r18_target" not in out
+
+
+def test_the_confirm_click_shows_a_pending_message_before_the_request_and_keeps_it_alive() -> None:
+    # The server needs seconds to record an approval; the page must say "sent" at once (not look
+    # frozen) and the confirm POST must survive a tab closed right after the click.
+    text = PAGE.read_text(encoding="utf-8")
+    assert text.index("Approval sent") < text.index('path(intentId, "confirm")')
+    assert 'path(intentId, "confirm"), { nonce: challenge.nonce, code: typed }, true)' in text
+    assert "options.keepalive = true" in text
