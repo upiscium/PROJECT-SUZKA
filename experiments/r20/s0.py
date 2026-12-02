@@ -558,6 +558,7 @@ class S0Session:
         S2 after the fifth.  Returns the two reviews (revision, path label)."""
 
         reviews: dict[str, Any] = {}
+        self.r15_reviews = reviews  # kept for a caller that reports a partial run (R20 smoke --script r15)
         seal = self.subject.evidence_dir / "p1.manifest.json"  # the case parameters: no model text
         capture = self.capture_dir / "p1.capture.json"  # real runs: the private directory
         seal_case(Case(f"r20-{self.subject.run_id}", S0_TARGET, "forced", 0, "normal"), seal)

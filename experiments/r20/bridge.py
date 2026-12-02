@@ -94,6 +94,12 @@ def review(state: Any, stage: str, timeout_s: float = TIMEOUT_S) -> dict[str, ob
         "changed": bool(result.changed),
         "revision": int(result.snapshot.revision),
         "path": ADMISSION_PATH,
+        # closed labels only (R20 smoke --script r15): the referent and the interpretation statuses, in episode order
+        "selected_referent": str(result.selected_referent)[:16],
+        "interpretation_statuses": [
+            str(getattr(episode.interpretation.status, "value", episode.interpretation.status))[:24]
+            for episode in result.snapshot.episodes
+        ],
     }
 
 
