@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -192,13 +193,23 @@ class AdapterRegistry:
         return updated_entry
 
     def _write(self, entries: builtins.list[AdapterEntry]) -> None:
+        """Write the registry whole or not at all: a temporary file in the same directory, fsynced, then renamed
+        over the registry (R21c-2: a crash mid-write used to leave a truncated registry)."""
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as registry_file:
-            json.dump(
-                {"adapters": [entry.to_json() for entry in entries]},
-                registry_file,
-                indent=2,
-            )
+        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", encoding="utf-8") as registry_file:
+                json.dump(
+                    {"adapters": [entry.to_json() for entry in entries]},
+                    registry_file,
+                    indent=2,
+                )
+                registry_file.flush()
+                os.fsync(registry_file.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _ensure_transition(self, current: AdapterStatus, target: AdapterStatus) -> None:
         allowed = {
