@@ -247,6 +247,8 @@ def _summary(job: TrainingJob, paths: Paths) -> str:
             result = validate_result(paths.jobs / job.job_id / "result.json", paths.jobs / job.job_id / "adapter",
                                      job_id=job.job_id, bundle_manifest=manifest, allow_fixture=True)
             peak = "n/a" if result.peak_reserved_bytes is None else f"{result.peak_reserved_bytes / 2**30:.2f} GiB reserved"
+            if result.backend == "fixture":
+                text += "\n  (fixture backend: nothing was trained, and import will refuse it)"
             text += (f"\n  backend {result.backend}, steps {result.steps_done}, loss {result.first_loss:.4f} -> {result.last_loss:.4f}, "
                      f"validation {result.validation_before} -> {result.validation_after}, peak VRAM {peak}, {result.seconds:.0f} s")
         except (BundleRefusal, ResultRefusal) as refusal:
@@ -254,36 +256,49 @@ def _summary(job: TrainingJob, paths: Paths) -> str:
     return text
 
 
+def _interrupt(*_: object) -> None:
+    raise KeyboardInterrupt
+
+
 def cmd_run(args: argparse.Namespace, settings: Settings, paths: Paths, out: Callable[[str], None]) -> int:
     store = _store(paths)
+    previous = signal.signal(signal.SIGTERM, _interrupt)  # before start: a SIGTERM never leaves a child unattended
     try:
-        runner = _runner(args, settings, paths, store)
-    except JobRefusal as refusal:
-        raise CliError(f"refused: {refusal.code} {refusal.detail}") from refusal
-    try:
-        for ended in runner.reconcile():  # a job a previous CLI left behind is resolved first
-            out(f"reconciled {ended.job_id}: {ended.state.value} ({ended.reason})")
         try:
-            job = runner.start(args.job_id)
+            runner = _runner(args, settings, paths, store)
         except JobRefusal as refusal:
-            raise CliError(f"not started: {refusal.code} {refusal.detail}") from refusal
-        out(f"{job.job_id}  {job.state.value}" + ("" if job.state is JobState.RUNNING else f" ({job.reason})"))
-        previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        started = time.monotonic()
+            raise CliError(f"refused: {refusal.code} {refusal.detail}") from refusal
         try:
-            while job.state in ACTIVE:
-                job = runner.wait(job.job_id, PROGRESS_SECONDS)
-                if job.state in ACTIVE:
-                    out(f"  ... running {time.monotonic() - started:.0f} s")
-        except KeyboardInterrupt:
-            out("cancelling ...")
-            job = runner.cancel(job.job_id)
+            for ended in runner.reconcile():  # a job a previous CLI left behind is resolved first
+                out(f"reconciled {ended.job_id}: {ended.state.value} ({ended.reason})")
+            try:
+                job = runner.start(args.job_id)
+            except JobRefusal as refusal:
+                raise CliError(f"not started: {refusal.code} {refusal.detail}") from refusal
+            out(f"{job.job_id}  {job.state.value}" + ("" if job.state is JobState.RUNNING else f" ({job.reason})"))
+            started = time.monotonic()
+            try:
+                while job.state in ACTIVE:
+                    job = runner.wait(job.job_id, PROGRESS_SECONDS)
+                    if job.state in ACTIVE:
+                        out(f"  ... running {time.monotonic() - started:.0f} s")
+            except KeyboardInterrupt:
+                out("cancelling ...")
+                signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl-C must not abandon the cancel
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                try:
+                    job = runner.cancel(args.job_id)
+                except JobRefusal:  # it ended between the last look and the interrupt
+                    job = store.get(args.job_id)
+                finally:
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGTERM, _interrupt)
+            out(_summary(job, paths))
+            return 0 if job.state is JobState.COMPLETED else 1
         finally:
-            signal.signal(signal.SIGTERM, previous)
-        out(_summary(job, paths))
-        return 0 if job.state is JobState.COMPLETED else 1
+            runner.close()
     finally:
-        runner.close()
+        signal.signal(signal.SIGTERM, previous)
 
 
 def cmd_status(args: argparse.Namespace, paths: Paths, out: Callable[[str], None]) -> int:
@@ -301,8 +316,14 @@ def cmd_status(args: argparse.Namespace, paths: Paths, out: Callable[[str], None
 
 
 def cmd_cancel(args: argparse.Namespace, settings: Settings, paths: Paths, out: Callable[[str], None]) -> int:
+    """Cancel a job left behind (reconciled first).  A job owned by a live ``run`` is cancelled with Ctrl-C there:
+    this command then reports RUNNER_LOCKED."""
+
     store = _store(paths)
-    runner = _runner(args, settings, paths, store)
+    try:
+        runner = _runner(args, settings, paths, store)
+    except JobRefusal as refusal:
+        raise CliError(f"not cancelled: {refusal.code} {refusal.detail}") from refusal
     try:
         runner.reconcile()
         out(_summary(runner.cancel(args.job_id), paths))
@@ -383,14 +404,14 @@ def main(argv: Sequence[str] | None = None, *, memory_factory: Callable[[Setting
             return cmd_adoption_template(args, out)
         settings = settings_loader(Path(args.config))
         paths = _paths(args)
+        if args.command == "build-bundle" and not _REVISION.fullmatch(args.revision):
+            raise CliError("--revision must be the pinned 40-hex revision")
         if args.command in ("candidates", "show", "build-bundle"):
             memory = memory_factory(settings)
             if args.command == "candidates":
                 return cmd_candidates(args, memory, out)
             if args.command == "show":
                 return cmd_show(args, memory, out)
-            if not _REVISION.fullmatch(args.revision):
-                raise CliError("--revision must be the pinned 40-hex revision")
             return cmd_build_bundle(args, settings, paths, memory, out)
         if args.command == "request":
             return cmd_request(args, paths, out)

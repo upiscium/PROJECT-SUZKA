@@ -136,7 +136,7 @@ def test_request_run_status_and_import_refuses_fixture(tmp_path: Path, capsys: p
     assert c("status", job_id) == 0 and "COMPLETED" in c.lines[-1]
     # never allow_fixture from this command
     assert c("import", job_id) == 1
-    assert "not imported" in capsys.readouterr().err
+    assert "FIXTURE_REFUSED" in capsys.readouterr().err
     assert not list((c.root / "adapters").glob("adapter-*"))
     assert not (c.tmp / "adapter_registry.json").exists() or "adapter-" not in (c.tmp / "adapter_registry.json").read_text(encoding="utf-8")
 
@@ -150,7 +150,7 @@ def test_run_refuses_when_the_journal_is_in_its_soft_band(tmp_path: Path, capsys
     assert c("request", bundle) == 0
     job_id = c.lines[-1].split()[0]
     assert c("run", job_id, "--backend", "fixture") == 1
-    assert "not started" in capsys.readouterr().err
+    assert "ADMISSION_REFUSED" in capsys.readouterr().err
     journal.write_bytes(b"x" * 600)  # exactly at the line: admitted
     assert c("run", job_id, "--backend", "fixture", "--cuda-visible-devices", "") == 0
 
@@ -186,3 +186,22 @@ def test_a_world_readable_training_root_is_refused(tmp_path: Path, capsys: pytes
     c.root.chmod(0o755)
     assert c("status") == 1
     assert "private" in capsys.readouterr().err
+
+
+def test_cancel_reports_a_held_runner_lock_and_a_finished_job(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from suzka.learning.training_job_runner import JobRunner
+
+    c = Cli(tmp_path)
+    bundle = c.bundle()
+    assert c("request", bundle) == 0
+    job_id = c.lines[-1].split()[0]
+    assert c("run", job_id, "--backend", "fixture", "--cuda-visible-devices", "") == 0
+    assert c("cancel", job_id, "--backend", "fixture") == 1  # COMPLETED: nothing to cancel, and no traceback
+    assert "not cancelled" in capsys.readouterr().err
+    store = cli._store(cli.Paths(c.root, c.root / "bundles", c.root / "jobs", c.root / "adapters", c.root / "jobs.sqlite3"))
+    holder = JobRunner(store, c.root / "jobs", c.root / "bundles", lambda *_: None)  # type: ignore[arg-type,return-value]
+    try:
+        assert c("cancel", job_id, "--backend", "fixture") == 1
+        assert "RUNNER_LOCKED" in capsys.readouterr().err
+    finally:
+        holder.close()
