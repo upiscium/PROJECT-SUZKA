@@ -135,6 +135,15 @@ class JobRunner:
             self._lock_fd = None
             raise JobRefusal("RUNNER_LOCKED", "another runner owns this jobs root") from error
 
+    def threads_alive(self) -> tuple[str, ...]:
+        """Names of the supervised training children that are still running (read-only).
+
+        They are processes, not threads, but the supervisor's termination proof (``suzka/api/supervisor.py``) finds
+        its owners by this method: a restart must not go on while a training child still runs, and a child that
+        has exited but whose job is not yet finalised is no longer alive."""
+
+        return tuple(f"training-job:{job_id}" for job_id, child in list(self._children.items()) if child.poll() is None)
+
     def close(self) -> None:
         """Release the runner lock (children are NOT stopped: an exiting process leaves them to ``reconcile``)."""
 

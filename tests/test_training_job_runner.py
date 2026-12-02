@@ -441,3 +441,14 @@ def test_a_failed_finalise_is_retried_by_the_next_poll(tmp_path: Path) -> None:
             time.sleep(0.05)
     assert fx.store.get(job.job_id).state is JobState.RUNNING and job.job_id in fx.runner._children  # noqa: SLF001
     assert fx.runner.poll(job.job_id).state is JobState.COMPLETED  # the child was not forgotten: the retry finalises it
+
+
+def test_threads_alive_lists_the_running_children_for_the_termination_proof(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path, "import time; open('ready', 'w').write('1'); time.sleep(60)")
+    assert fx.runner.threads_alive() == ()
+    job = fx.queued()
+    fx.runner.start(job.job_id)
+    wait_for(tmp_path / "jobs" / job.job_id / "ready")
+    assert fx.runner.threads_alive() == (f"training-job:{job.job_id}",)
+    fx.runner.cancel(job.job_id)
+    assert fx.runner.threads_alive() == ()  # stopped: the proof can pass

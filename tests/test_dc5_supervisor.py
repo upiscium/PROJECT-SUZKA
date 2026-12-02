@@ -975,6 +975,9 @@ def test_every_thread_creating_site_has_a_threads_alive_owner() -> None:
         "suzka/r19/scheduler.py": 1,
         "suzka/r18/approval_owner.py": 2,
         "suzka/r18/executor.py": 2,
+        # R21b (#525): supervised training CHILD PROCESSES (not threads): the Popen annotation, the Popen call and
+        # its stdin argument.  JobRunner.threads_alive() lists the running children; 21c puts the runner in app.state.
+        "suzka/learning/training_job_runner.py": 3,
         # DC-6: the HARD-band watcher (found in app.state by threads_alive()).
         "suzka/runtime/hard_band_watcher.py": 1,
     }, (
