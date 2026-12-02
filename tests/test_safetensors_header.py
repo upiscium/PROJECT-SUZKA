@@ -123,3 +123,46 @@ def test_check_lora_refuses_anything_that_is_not_a_lora_of_this_rank_on_the_lang
                                          f"{PREFIX}.lora_B.weight": ("I64", [8, 16], b"\x00" * 1024)}), 16) == "WEIGHTS_NOT_LORA"  # not a float
     two = {**lora(), **lora(prefix="base_model.model.model.language_model.layers.1.self_attn.q_proj")}
     assert check_lora(table_of(two), 16) == 2
+
+
+# --------------------------------------------------------------- review follow-up (PR #530)
+
+
+def test_a_dtype_that_is_not_a_string_is_a_closed_refusal_not_an_exception(tmp_path: Path) -> None:
+    for dtype in (["F32"], 5, None, {"a": 1}):
+        header = {"a.lora_A.weight": {"dtype": dtype, "shape": [1], "data_offsets": [0, 4]}}
+        assert code_of(read_header, raw_file(tmp_path / f"d{abs(hash(str(dtype)))}", header, b"\x00" * 4)) == "WEIGHTS_INVALID", dtype
+
+
+def test_a_hostile_shape_is_refused_at_once(tmp_path: Path) -> None:
+    import time
+
+    started = time.monotonic()
+    huge = {"a": {"dtype": "F32", "shape": [10**18] * 200_000, "data_offsets": [0, 4]}}
+    assert code_of(read_header, raw_file(tmp_path / "huge", huge, b"\x00" * 4)) == "WEIGHTS_INVALID"
+    deep = {"a": {"dtype": "F32", "shape": [1] * (sh.MAX_DIMENSIONS + 1), "data_offsets": [0, 4]}}
+    assert code_of(read_header, raw_file(tmp_path / "deep", deep, b"\x00" * 4)) == "WEIGHTS_INVALID"
+    big = {"a": {"dtype": "F32", "shape": [2**30, 2**30], "data_offsets": [0, 4]}}
+    assert code_of(read_header, raw_file(tmp_path / "big", big, b"\x00" * 4)) == "WEIGHTS_INVALID"
+    assert time.monotonic() - started < 5.0  # it used to take about half a minute for the first of these
+
+
+def test_a_duplicate_key_and_a_header_that_does_not_begin_with_a_brace_are_refused(tmp_path: Path) -> None:
+    duplicate = b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    assert code_of(read_header, raw_file(tmp_path / "dup", duplicate, b"\x00" * 4)) == "WEIGHTS_INVALID"
+    assert code_of(read_header, raw_file(tmp_path / "space", b' {"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}', b"\x00" * 4)) == "WEIGHTS_INVALID"
+    short = tmp_path / "short-prefix"
+    short.write_bytes(struct.pack("<Q", 5) + b"{")
+    assert code_of(read_header, short) == "WEIGHTS_INVALID"
+
+
+def test_the_language_model_check_is_a_path_segment_not_a_substring(tmp_path: Path) -> None:
+    def table_of(prefix: str) -> dict[str, Any]:
+        path = tmp_path / f"p{abs(hash(prefix))}.safetensors"
+        write_minimal(path, lora(prefix=prefix))
+        return read_header(path)
+
+    check_lora(table_of("base_model.model.model.language_model.layers.0.q_proj"), 16)
+    for bad in ("base_model.model.model.vision_tower.language_model_x.q_proj", "base_model.model.language_model.audio_tower.q_proj",
+                "base_model.model.language_model2.q_proj", "base_model.model.model.language_model.vision_model.q_proj"):
+        assert code_of(check_lora, table_of(bad), 16) == "WEIGHTS_NOT_LORA", bad

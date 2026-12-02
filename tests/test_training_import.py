@@ -74,6 +74,12 @@ class Lab:
                           allow_fixture=kwargs.pop("allow_fixture", True), **kwargs)
 
 
+def adapter_dirs(lab: Lab) -> list[str]:
+    """The adapters in the root: the root itself (and its lock file) may exist after a refusal, an adapter must not."""
+
+    return sorted(p.name for p in lab.adapters.iterdir() if p.name.startswith("adapter-")) if lab.adapters.exists() else []
+
+
 def code_of(function: Any, *args: Any, **kwargs: Any) -> str:
     with pytest.raises(ImportRefusal) as caught:
         function(*args, **kwargs)
@@ -113,7 +119,7 @@ def test_importing_twice_is_a_no_op_and_the_registry_keeps_one_entry(tmp_path: P
 def test_a_fixture_result_is_refused_unless_the_caller_says_so(tmp_path: Path) -> None:
     lab = Lab(tmp_path)
     assert code_of(lab.run, allow_fixture=False) == "FIXTURE_REFUSED"
-    assert lab.registry.list() == [] and not lab.adapters.exists() and lab.store.get_import(lab.job.job_id) is None
+    assert lab.registry.list() == [] and adapter_dirs(lab) == [] and lab.store.get_import(lab.job.job_id) is None
 
 
 def test_only_a_completed_job_can_be_imported(tmp_path: Path) -> None:
@@ -155,16 +161,16 @@ def weights_bytes(directory: Path, tensors: dict[str, Any]) -> bytes:
 
 
 def test_the_weights_file_itself_is_checked_even_for_a_consistent_job(tmp_path: Path) -> None:
-    sources = {
-        "garbage": lambda: b"not a safetensors file at all",
-        "wrong-rank": lambda: weights_bytes(tmp_path / "w1", lora(4)),
-        "vision-tensors": lambda: weights_bytes(tmp_path / "w2", lora(prefix="base_model.model.model.vision_tower.encoder.0.proj")),
-        "not-lora": lambda: weights_bytes(tmp_path / "w3", {"layers.0.weight": ("F32", [2, 2], b"\x00" * 16)}),
+    sources = {  # name -> (the weights, the code the importer must answer with)
+        "garbage": (lambda: b"not a safetensors file at all", "WEIGHTS_INVALID"),
+        "wrong-rank": (lambda: weights_bytes(tmp_path / "w1", lora(4)), "WEIGHTS_NOT_LORA"),
+        "vision-tensors": (lambda: weights_bytes(tmp_path / "w2", lora(prefix="base_model.model.model.vision_tower.encoder.0.proj")), "WEIGHTS_NOT_LORA"),
+        "not-lora": (lambda: weights_bytes(tmp_path / "w3", {"layers.0.weight": ("F32", [2, 2], b"\x00" * 16)}), "WEIGHTS_NOT_LORA"),
     }
-    for name, make in sources.items():
+    for name, (make, expected) in sources.items():
         lab = Lab(tmp_path / name, weights=make())
-        assert code_of(lab.run) in ("WEIGHTS_INVALID", "WEIGHTS_NOT_LORA"), name
-        assert lab.registry.list() == [] and not lab.adapters.exists(), name  # nothing was copied or registered
+        assert code_of(lab.run) == expected, name
+        assert lab.registry.list() == [] and adapter_dirs(lab) == [], name  # nothing was copied or registered
 
 
 def test_a_crash_between_the_steps_is_completed_by_running_the_import_again(tmp_path: Path) -> None:
@@ -188,7 +194,7 @@ def test_a_crash_between_the_steps_is_completed_by_running_the_import_again(tmp_
     def crash_record(*_args: Any) -> None:
         raise RuntimeError("power cut after the registry")
 
-    other.store.record_import = crash_record  # type: ignore[method-assign]
+    other.store.record_import = crash_record  # type: ignore[method-assign, assignment]
     with pytest.raises(RuntimeError):
         other.run()
     assert len(other.registry.list()) == 1 and other.store.get_import(other.job.job_id) is None
@@ -212,7 +218,7 @@ def test_a_directory_or_registry_entry_with_other_content_is_never_overwritten(t
     changed = imported.adapter_dir / PROVENANCE_NAME
     os.chmod(changed, 0o600)
     changed.write_bytes(b"{}\n")
-    assert code_of(lab.run) == "ADAPTER_EXISTS_DIFFERENT"  # an imported adapter that was altered is noticed, not re-trusted
+    assert code_of(lab.run) == "IMPORT_RECORD_INCONSISTENT"  # an imported adapter that was altered is noticed, not re-trusted
 
 
 def test_the_adapters_root_must_be_private_and_not_a_link(tmp_path: Path) -> None:
@@ -285,3 +291,128 @@ def test_the_registry_is_written_whole_or_not_at_all(tmp_path: Path) -> None:
     assert registry.path.read_bytes() == before  # the old registry is intact
     assert [item.name for item in tmp_path.iterdir() if item.name.endswith(".tmp")] == []  # and no temporary file is left
     assert [e.adapter_id for e in registry.list()] == ["adapter-a"]
+
+
+# --------------------------------------------------------------- review follow-up (PR #530)
+
+
+def test_the_weights_are_checked_on_the_copy_that_is_put_in_place(tmp_path: Path) -> None:
+    import suzka.learning.training_import as module
+
+    lab = Lab(tmp_path)
+    seen: list[Path] = []
+    original = module.read_header
+
+    def spy(path: Path) -> Any:
+        seen.append(path)
+        return original(path)
+
+    module.read_header = spy  # type: ignore[assignment]
+    try:
+        lab.run()
+    finally:
+        module.read_header = original  # type: ignore[assignment]
+    assert len(seen) == 2 and seen[0].is_relative_to(lab.jobs)  # early, on the source
+    assert seen[1].is_relative_to(lab.adapters) and seen[1].parent.name.startswith(".tmp-")  # authoritatively, on the copy
+
+
+def test_an_import_already_recorded_is_answered_without_the_job_directory_or_the_bundle(tmp_path: Path) -> None:
+    import shutil
+
+    lab = Lab(tmp_path)
+    first = lab.run()
+    shutil.rmtree(lab.jobs)  # the job directory and the bundle were cleaned up after the import
+    for entry in (lab.tmp / "bundles").rglob("*"):
+        os.chmod(entry, 0o700)
+    shutil.rmtree(lab.tmp / "bundles")
+    again = lab.run()
+    assert again.created is False and again.adapter_id == first.adapter_id and again.provenance_sha256 == first.provenance_sha256
+    (first.adapter_dir / "adapter_config.json").write_text("{}")  # an imported adapter altered afterwards is noticed
+    assert code_of(lab.run) == "IMPORT_RECORD_INCONSISTENT"
+
+
+def test_a_recorded_import_whose_registry_entry_or_provenance_is_gone_is_refused(tmp_path: Path) -> None:
+    lab = Lab(tmp_path / "a")
+    imported = lab.run()
+    os.chmod(imported.adapter_dir / PROVENANCE_NAME, 0o600)
+    (imported.adapter_dir / PROVENANCE_NAME).write_bytes(b"{}\n")
+    assert code_of(lab.run) == "IMPORT_RECORD_INCONSISTENT"
+    other = Lab(tmp_path / "b")
+    other.run()
+    other.registry.path.write_text(json.dumps({"adapters": []}))  # the registry lost the entry
+    assert code_of(other.run) == "IMPORT_RECORD_INCONSISTENT"
+
+
+def test_the_temporary_directory_of_a_crashed_import_is_removed_by_the_next_one(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.adapters.mkdir(mode=0o700)
+    stale = lab.adapters / f".tmp-{adapter_id_for(lab.job.job_id)}-{'0' * 32}"  # left by another process
+    stale.mkdir(mode=0o700)
+    (stale / "adapter_model.safetensors").write_bytes(b"x" * 1000)
+    lab.run()
+    assert not stale.exists() and sorted(p.name for p in lab.adapters.iterdir() if p.name.startswith(".tmp-")) == []
+
+
+def test_a_relative_adapters_root_is_stored_as_an_absolute_path(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    previous = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        imported = import_job(lab.store, lab.jobs, tmp_path / "bundles", lab.registry, Path("rel-adapters"), lab.job.job_id, allow_fixture=True)
+    finally:
+        os.chdir(previous)
+    entry = lab.registry.lookup(imported.adapter_id)
+    assert entry is not None and Path(entry.path).is_absolute() and entry.path == str(tmp_path / "rel-adapters" / imported.adapter_id)
+
+
+def test_the_import_lock_times_out_and_never_leaks_a_descriptor(tmp_path: Path) -> None:
+    import fcntl
+
+    import suzka.learning.training_import as module
+
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    holder = os.open(root / ".import.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    previous = module._lock.TIMEOUT_S  # noqa: SLF001
+    module._lock.TIMEOUT_S = 0.3  # type: ignore[misc]  # noqa: SLF001
+    try:
+        before = len(os.listdir("/proc/self/fd"))
+        with pytest.raises(ImportRefusal) as caught:
+            module._lock(root).__enter__()  # noqa: SLF001
+        assert caught.value.code == "IMPORT_BUSY" and len(os.listdir("/proc/self/fd")) == before
+    finally:
+        module._lock.TIMEOUT_S = previous  # type: ignore[misc]  # noqa: SLF001
+        os.close(holder)
+
+
+def test_the_registry_keeps_its_permissions_is_written_through_a_link_and_survives_threads(tmp_path: Path) -> None:
+    import threading
+
+    registry = AdapterRegistry(settings_for(tmp_path))
+    registry.register_candidate(adapter_id="adapter-a", adapter_path=tmp_path / "a", dataset_path=tmp_path / "d", dataset_hash="h")
+    os.chmod(registry.path, 0o640)
+    registry.register_candidate(adapter_id="adapter-b", adapter_path=tmp_path / "b", dataset_path=tmp_path / "d", dataset_hash="h")
+    assert stat.S_IMODE(registry.path.stat().st_mode) == 0o640  # an operator's chmod is kept
+    real = tmp_path / "real-registry.json"
+    registry.path.rename(real)
+    registry.path.symlink_to(real)
+    registry.register_candidate(adapter_id="adapter-c", adapter_path=tmp_path / "c", dataset_path=tmp_path / "d", dataset_hash="h")
+    assert registry.path.is_symlink() and len(json.loads(real.read_text())["adapters"]) == 3  # written THROUGH the link, as before
+    errors: list[BaseException] = []
+    entries = registry.list()
+
+    def write() -> None:
+        try:
+            for _ in range(20):
+                registry._write(entries)  # noqa: SLF001
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    threads = [threading.Thread(target=write) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors and len(registry.list()) == 3  # each thread has its own temporary file: no collision, a valid file
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []

@@ -9,6 +9,8 @@ from enum import StrEnum
 import json
 import os
 from pathlib import Path
+import stat
+import tempfile
 from typing import Any
 
 from suzka.config import Settings
@@ -193,13 +195,16 @@ class AdapterRegistry:
         return updated_entry
 
     def _write(self, entries: builtins.list[AdapterEntry]) -> None:
-        """Write the registry whole or not at all: a temporary file in the same directory, fsynced, then renamed
-        over the registry (R21c-2: a crash mid-write used to leave a truncated registry)."""
+        """Write the registry whole or not at all: a uniquely named temporary file in the same directory (two threads
+        or processes never share one), fsynced, renamed over the registry, and the directory fsynced.  The existing
+        file's permissions are kept (a new file is private); a registry that is a symlink is written THROUGH, as before."""
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        target = Path(os.path.realpath(self.path))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        temporary = Path(name)
         try:
-            with temporary.open("w", encoding="utf-8") as registry_file:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as registry_file:
                 json.dump(
                     {"adapters": [entry.to_json() for entry in entries]},
                     registry_file,
@@ -207,7 +212,14 @@ class AdapterRegistry:
                 )
                 registry_file.flush()
                 os.fsync(registry_file.fileno())
-            os.replace(temporary, self.path)
+            if target.exists():
+                os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+            os.replace(temporary, target)
+            directory = os.open(target.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
 

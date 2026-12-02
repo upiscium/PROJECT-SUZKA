@@ -221,7 +221,8 @@ class JobStore:
                 connection.execute("PRAGMA journal_mode = WAL")
                 return
             except sqlite3.OperationalError as error:
-                if "locked" not in str(error) and "busy" not in str(error):
+                busy = getattr(error, "sqlite_errorname", "") in ("SQLITE_BUSY", "SQLITE_LOCKED") or "locked" in str(error) or "busy" in str(error)
+                if not busy:
                     raise
                 time.sleep(0.05)
         connection.execute("PRAGMA journal_mode = WAL")  # still busy after ~10 s: let the error surface
