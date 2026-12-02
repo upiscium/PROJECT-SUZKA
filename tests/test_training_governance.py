@@ -115,7 +115,7 @@ def test_ordinary_text_is_not_flagged() -> None:
 def test_a_full_width_or_zero_width_spelling_does_not_bypass_the_scan() -> None:
     full_width = "".join(chr(ord(ch) + 0xFEE0) if "!" <= ch <= "~" else ch for ch in "AK" + "IA" + "ABCDEFGHIJKLMNOP")
     assert "AWS_ACCESS_KEY" in scan_secrets(full_width)
-    split = "AK" + "​" + "IA" + "ABCDEFGHIJKLMNOP"
+    split = "AK" + "\u200b" + "IA" + "ABCDEFGHIJKLMNOP"
     assert "AWS_ACCESS_KEY" in scan_secrets(split)
 
 
@@ -233,7 +233,7 @@ def test_text_that_cannot_be_encoded_is_a_refusal_not_an_exception() -> None:
 
 def test_every_invisible_format_character_is_removed_before_the_scan() -> None:
     key = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
-    for invisible in ("­", "‎", "‪", "⁡", "​", "﻿"):
+    for invisible in ("\u00ad", "\u200e", "\u202a", "\u2061", "\u200b", "\ufeff"):
         assert "AWS_ACCESS_KEY" in scan_secrets(key[:3] + invisible + key[3:]), repr(invisible)
 
 

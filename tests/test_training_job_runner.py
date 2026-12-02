@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import time
 from typing import Any
@@ -219,13 +221,13 @@ def test_reconcile_stops_a_child_left_by_an_earlier_process_and_fails_the_job(tm
     running = fx.runner.start(job.job_id)
     wait_for(tmp_path / "jobs" / job.job_id / "ready")
     assert running.runner_pid is not None and alive(running.runner_pid)
+    old_handle = fx.runner._children[job.job_id]  # noqa: SLF001 - the old process's Popen: to see HOW the child ended
+    assert code_of(fx.new_runner) == "RUNNER_LOCKED"  # the old runner still owns the root: no second supervisor
+    fx.runner.close()  # the old process dies: its lock goes away, its child keeps running
     successor = fx.new_runner(grace_s=0.5)  # a "restart": a new runner with no memory of the child
     ended = successor.reconcile()
     assert [(j.job_id, j.state, j.reason) for j in ended] == [(job.job_id, JobState.FAILED, "INTERRUPTED_RESTART")]
-    fx.runner._children.clear()  # noqa: SLF001 - the old runner's handle: reap the killed child
-    deadline = time.monotonic() + WAIT
-    while alive(running.runner_pid) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    assert old_handle.wait(timeout=WAIT) in (-signal.SIGTERM, -signal.SIGKILL)  # it really was signalled, then reaped
     assert not alive(running.runner_pid)
 
 
@@ -299,6 +301,7 @@ def test_a_symlinked_jobs_root_is_refused(tmp_path: Path) -> None:
 def test_a_closed_admission_gate_refuses_a_new_job_but_never_stops_a_running_one(tmp_path: Path) -> None:
     gate = {"open": True}
     fx = Fixture(tmp_path, "import time; time.sleep(60)")
+    fx.runner.close()
     fx.runner = JobRunner(fx.store, tmp_path / "jobs", fx.bundle_root, fx.command_for, grace_s=1.0, admission=lambda: gate["open"])
     first, second = fx.queued(), fx.queued()
     fx.runner.start(first.job_id)
@@ -311,3 +314,130 @@ def test_a_closed_admission_gate_refuses_a_new_job_but_never_stops_a_running_one
     fx.source = RESULT
     assert fx.runner.start(second.job_id).state is JobState.RUNNING
     fx.runner.wait(second.job_id, WAIT)
+
+
+# --------------------------------------------------------------------- review follow-up (PR #528)
+
+
+def test_a_second_runner_on_the_same_root_is_refused_until_the_first_closes(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    assert code_of(fx.new_runner) == "RUNNER_LOCKED"
+    fx.runner.close()
+    fx.runner.close()  # closing twice is harmless
+    fx.new_runner().close()
+
+
+def test_the_signalling_guards_never_touch_init_this_process_or_a_non_leader(tmp_path: Path) -> None:
+    JobRunner._terminate(1, force=True)  # noqa: SLF001
+    JobRunner._terminate(0, force=True)  # noqa: SLF001
+    JobRunner._terminate(os.getpid(), force=True)  # noqa: SLF001 - this very process: a no-op, the test goes on
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])  # NOT a group leader (same group as us)
+    try:
+        JobRunner._terminate(child.pid, force=True)  # noqa: SLF001
+        time.sleep(0.2)
+        assert child.poll() is None  # it was not signalled: its pid does not lead its own group
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_a_row_naming_this_very_process_is_resolved_without_signalling_it(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    mine = os.getpid()
+    store = JobStore(tmp_path / "self.sqlite3")
+    job = store.request(fx.bundle_id, Requester.HUMAN)
+    store.transition(job.job_id, JobState.RUNNING, "STARTED", runner=(mine, process_start_ticks(mine) or 1, boot_id()))
+    runner = JobRunner(store, tmp_path / "jobs-self", fx.bundle_root, fx.command_for, grace_s=0.2)
+    ended = runner.reconcile()  # the identity matches (it IS this process), so it is "found" -- and must not be signalled
+    assert [(j.state, j.reason) for j in ended] == [(JobState.FAILED, "INTERRUPTED_RESTART")]
+    assert alive(mine)
+
+
+def test_a_row_with_start_ticks_zero_is_never_trusted_even_if_the_pid_is_alive(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    bystander = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        store = JobStore(tmp_path / "zero.sqlite3")
+        job = store.request(fx.bundle_id, Requester.HUMAN)
+        store.transition(job.job_id, JobState.RUNNING, "STARTED", runner=(bystander.pid, 0, boot_id()))
+        ended = JobRunner(store, tmp_path / "jobs-zero", fx.bundle_root, fx.command_for, grace_s=0.2).reconcile()
+        assert [(j.state, j.reason) for j in ended] == [(JobState.FAILED, "INTERRUPTED")]
+        assert bystander.poll() is None  # alive: a start time of 0 is never an identity
+        init_row = store.request(fx.bundle_id, Requester.HUMAN)
+        store.transition(init_row.job_id, JobState.RUNNING, "STARTED", runner=(1, process_start_ticks(1) or 1, boot_id()))
+        again = JobRunner(store, tmp_path / "jobs-zero2", fx.bundle_root, fx.command_for, grace_s=0.2).reconcile()
+        assert [(j.state, j.reason) for j in again] == [(JobState.FAILED, "INTERRUPTED")]  # pid 1 is never ours
+        assert alive(1)
+    finally:
+        os.killpg(bystander.pid, signal.SIGKILL)
+        bystander.wait()
+
+
+def test_a_grandchild_that_ignores_sigterm_dies_with_the_cancel(tmp_path: Path) -> None:
+    source = (
+        "import subprocess, sys, time\n"
+        "code = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(\"gc.ready\", \"w\").write(\"1\"); time.sleep(60)'\n"
+        "p = subprocess.Popen([sys.executable, '-I', '-c', code])\n"
+        "open('grandchild.pid', 'w').write(str(p.pid))\n"
+        "open('ready', 'w').write('1')\n"
+        "time.sleep(60)\n"  # the leader dies of SIGTERM at once; the grandchild ignores it
+    )
+    fx = Fixture(tmp_path, source, grace_s=1.0)
+    job = fx.queued()
+    fx.runner.start(job.job_id)
+    directory = tmp_path / "jobs" / job.job_id
+    wait_for(directory / "ready")
+    wait_for(directory / "gc.ready")
+    grandchild = int((directory / "grandchild.pid").read_text())
+    assert alive(grandchild)
+    assert fx.runner.cancel(job.job_id).state is JobState.CANCELLED
+    deadline = time.monotonic() + WAIT
+    while alive(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not alive(grandchild)  # the group got a SIGKILL even though the leader had already gone
+
+
+def test_a_result_that_is_a_fifo_is_invalid_and_never_blocks(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path, "import os; os.mkfifo('result.json')")
+    job = fx.queued()
+    fx.runner.start(job.job_id)
+    done = fx.runner.wait(job.job_id, WAIT)
+    assert done.state is JobState.FAILED and done.reason == "RESULT_INVALID"
+
+
+def test_every_way_of_failing_to_start_ends_the_job_failed_not_stuck(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path)
+    boom = fx.queued()
+    fx.runner.command_for = lambda *_a: (_ for _ in ()).throw(RuntimeError("backend bug"))
+    assert fx.runner.start(boom.job_id).reason == "START_FAILED"
+    fx.runner.command_for = fx.command_for
+    taken = fx.queued()
+    (tmp_path / "jobs" / taken.job_id).mkdir()  # the directory already exists
+    assert fx.runner.start(taken.job_id).reason == "START_FAILED"
+    after = fx.queued()
+    fx.source = RESULT
+    assert fx.runner.start(after.job_id).state is JobState.RUNNING  # nothing is stuck: the worker is free
+    fx.runner.wait(after.job_id, WAIT)
+
+
+def test_a_failed_finalise_is_retried_by_the_next_poll(tmp_path: Path) -> None:
+    fx = Fixture(tmp_path, RESULT)
+    job = fx.queued()
+    fx.runner.start(job.job_id)
+    original = fx.runner._finalise  # noqa: SLF001
+    calls: list[int] = []
+
+    def flaky(running: TrainingJob, code: int) -> TrainingJob:
+        calls.append(code)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        return original(running, code)
+
+    fx.runner._finalise = flaky  # type: ignore[method-assign]  # noqa: SLF001
+    deadline = time.monotonic() + WAIT
+    with pytest.raises(RuntimeError):
+        while time.monotonic() < deadline:
+            fx.runner.poll(job.job_id)
+            time.sleep(0.05)
+    assert fx.store.get(job.job_id).state is JobState.RUNNING and job.job_id in fx.runner._children  # noqa: SLF001
+    assert fx.runner.poll(job.job_id).state is JobState.COMPLETED  # the child was not forgotten: the retry finalises it

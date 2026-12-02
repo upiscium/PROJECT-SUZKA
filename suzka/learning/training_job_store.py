@@ -12,6 +12,8 @@ the bundle id and counts, who asked, the state, the exit code, a closed reason a
   ``QUEUED -> RUNNING | CANCELLED | FAILED`` (FAILED = it could not start); ``RUNNING -> COMPLETED | FAILED | CANCEL_REQUESTED``;
   ``CANCEL_REQUESTED -> CANCELLED``.  COMPLETED, FAILED and CANCELLED are terminal and never change again.
 * Rows are never deleted, so every job stays attributable (which bundle, which request, how it ended).
+* A terminal row is frozen by a trigger, so the runner / exit / result columns are written WITH the transition that
+  needs them (``transition(..., runner=..., exit_code=..., result=...)``), never afterwards.
 
 No model, no GPU, no owner state, no wall-clock in any bundle: times here belong to the job, not to its data.
 """
@@ -155,14 +157,22 @@ class JobStore:
         if path.is_symlink():
             raise JobRefusal("STORE_INVALID", "the job store must not be a symlink")
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        existed = path.exists()
         with self._connect() as connection:
-            if not existed or connection.execute("PRAGMA user_version").fetchone()[0] == 0:
-                with connection:
-                    for statement in _statements():
+            try:
+                connection.execute("BEGIN IMMEDIATE")  # one writer at a time: a second first start waits, then sees the schema
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    if connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] != 0:
+                        raise JobRefusal("STORE_INVALID", "the file is a database that is not a job store")
+                    for statement in _statements():  # every DDL statement and user_version, or none of them
                         connection.execute(statement)
-            elif connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                raise JobRefusal("STORE_INVALID", "unsupported job store schema")
+                elif version != SCHEMA_VERSION:
+                    raise JobRefusal("STORE_INVALID", "unsupported job store schema")
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
         os.chmod(path, 0o600)
 
     @contextmanager
@@ -195,16 +205,17 @@ class JobStore:
         if idempotency_key is not None and (type(idempotency_key) is not str or not _KEY.fullmatch(idempotency_key)):
             raise JobRefusal("REQUEST_INVALID", "idempotency_key form")
         with self._connect() as connection:
-            if idempotency_key is not None:
-                row = connection.execute("SELECT * FROM jobs WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
-                if row is not None:
-                    if row["bundle_id"] != bundle_id or row["requested_by"] != requested_by.value:
-                        raise JobRefusal("IDEMPOTENCY_CONFLICT", "that key was used for another request")
-                    return self._job(row)
             job_id = "job-" + secrets.token_hex(16)
             now = self._now()
             try:
-                connection.execute("BEGIN IMMEDIATE")  # the row and its event in one transaction
+                connection.execute("BEGIN IMMEDIATE")  # the lookup, the row and its event in ONE transaction: no race on the key
+                if idempotency_key is not None:
+                    row = connection.execute("SELECT * FROM jobs WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+                    if row is not None:
+                        if row["bundle_id"] != bundle_id or row["requested_by"] != requested_by.value:
+                            raise JobRefusal("IDEMPOTENCY_CONFLICT", "that key was used for another request")
+                        connection.execute("COMMIT")
+                        return self._job(row)
                 connection.execute(
                     "INSERT INTO jobs (job_id, bundle_id, requested_by, idempotency_key, state, created_utc, updated_utc, reason) "
                     "VALUES (?, ?, ?, ?, 'QUEUED', ?, ?, 'REQUESTED')",
@@ -219,7 +230,7 @@ class JobStore:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
-            return self.get(job_id)
+        return self.get(job_id)
 
     def get(self, job_id: str) -> TrainingJob:
         if type(job_id) is not str or not _JOB_ID.fullmatch(job_id):
@@ -230,7 +241,7 @@ class JobStore:
             raise JobRefusal("JOB_UNKNOWN", "no such job")
         return self._job(row)
 
-    def list(self, state: JobState | None = None) -> list[TrainingJob]:
+    def list_jobs(self, state: JobState | None = None) -> list[TrainingJob]:
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM jobs" + ("" if state is None else " WHERE state = ?") + " ORDER BY created_utc, job_id",
@@ -277,7 +288,9 @@ class JobStore:
                 try:
                     connection.execute(f"UPDATE jobs SET {assignments} WHERE job_id = ?", (*columns.values(), job_id))
                 except sqlite3.IntegrityError as error:
-                    if to_state is JobState.RUNNING and "UNIQUE" in str(error):
+                    if to_state is JobState.RUNNING and (
+                        "one_active_job" in str(error) or getattr(error, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE"
+                    ):
                         raise JobRefusal("WORKER_BUSY", "another job is running") from error
                     raise
                 connection.execute(
