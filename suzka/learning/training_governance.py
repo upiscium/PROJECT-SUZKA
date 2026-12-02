@@ -104,7 +104,21 @@ def _bounded_text(value: object, limit: int, what: str) -> str:
     return value
 
 
-def _identifier(value: object, what: str, code: str) -> str:
+def validate_reason(value: object) -> str:
+    """The Human's reason for adopting a record.  It is copied into the manifest, so it is text like any other:
+    non-empty, bounded, encodable, no NUL and no credential."""
+
+    reason = _bounded_text(value, MAX_REASON_CHARS, "reason")
+    try:
+        reason.encode("utf-8")
+    except UnicodeEncodeError as error:  # a lone surrogate (e.g. from a JSON "\\ud800")
+        raise GovernanceRefusal("ADOPTION_LIST_INVALID", "a reason is not valid text") from error
+    if scan_secrets(reason):
+        raise GovernanceRefusal("ADOPTION_LIST_INVALID", "a reason looks like a credential")
+    return reason
+
+
+def check_identifier(value: object, what: str, code: str) -> str:
     if type(value) is not str or not _IDENTIFIER.fullmatch(value):
         raise GovernanceRefusal(code, f"{what} must match [A-Za-z0-9][A-Za-z0-9._:-]* (at most {MAX_ID_CHARS} characters)")
     return value
@@ -123,10 +137,8 @@ def parse_adoption_list(raw: object) -> tuple[Adoption, ...]:
     for entry in entries:
         if type(entry) is not dict or set(entry) != _ENTRY_KEYS:
             raise GovernanceRefusal("ADOPTION_LIST_INVALID", "an entry must be an object with exactly episode_id and reason")
-        episode_id = _identifier(entry["episode_id"], "episode_id", "ADOPTION_LIST_INVALID")
-        reason = _bounded_text(entry["reason"], MAX_REASON_CHARS, "reason")
-        if scan_secrets(reason):  # the reason is copied into the manifest: it is text like any other
-            raise GovernanceRefusal("ADOPTION_LIST_INVALID", "a reason looks like a credential")
+        episode_id = check_identifier(entry["episode_id"], "episode_id", "ADOPTION_LIST_INVALID")
+        reason = validate_reason(entry["reason"])
         if episode_id in seen:
             raise GovernanceRefusal("ADOPTION_LIST_INVALID", "an episode is adopted twice")
         seen.add(episode_id)
@@ -210,9 +222,9 @@ def _check_text(value: object, what: str) -> str:
 def inspect_record(record: CandidateRecord) -> None:
     """Refuse the record unless it passes every gate.  Fail closed: any unexpected error refuses."""
 
-    _identifier(record.episode_id, "episode id", "RECORD_INVALID")
+    check_identifier(record.episode_id, "episode id", "RECORD_INVALID")
     if record.context_id is not None:
-        _identifier(record.context_id, "context id", "RECORD_INVALID")
+        check_identifier(record.context_id, "context id", "RECORD_INVALID")
     user_input = _check_text(record.user_input, "input")
     response = _check_text(record.response, "response")
     try:
@@ -288,7 +300,7 @@ def govern(
 
 
 __all__ = [
-    "CODES", "SCANNER_VERSION", "SCHEMA", "Adoption", "CandidateRecord", "GovernanceRefusal", "SplitRecord",
-    "SplitResult", "assign_splits", "content_digest", "govern", "inspect_record", "parse_adoption_list",
-    "scan_secrets", "select_adopted",
+    "CODES", "MAX_REASON_CHARS", "SCANNER_VERSION", "SCHEMA", "Adoption", "CandidateRecord", "GovernanceRefusal",
+    "SplitRecord", "SplitResult", "assign_splits", "check_identifier", "content_digest", "govern", "inspect_record",
+    "parse_adoption_list", "scan_secrets", "select_adopted", "validate_reason",
 ]

@@ -35,15 +35,14 @@ import uuid
 from typing import Any, Final
 
 from suzka.learning.training_governance import (
-    MAX_REASON_CHARS,
     SCANNER_VERSION,
     CandidateRecord,
     GovernanceRefusal,
     SplitResult,
-    _identifier,
+    check_identifier,
     content_digest,
     inspect_record,
-    scan_secrets,
+    validate_reason,
 )
 
 SCHEMA: Final = 1
@@ -158,6 +157,7 @@ def build_bundle(split: SplitResult, spec: BundleSpec, *, not_adopted: int) -> T
     seen_ids: set[str] = set()
     for item in split.records:  # the gates run at build time too: a bundle never holds a record that fails them
         inspect_record(item.record)
+        validate_reason(item.reason)
         if item.split not in SPLITS or item.content_sha256 != content_digest(item.record):
             raise BundleRefusal("SPEC_INVALID", "a split record has an unknown split or a stale content digest")
         if item.record.episode_id in seen_ids:
@@ -343,12 +343,13 @@ def _verify(directory: Path, expected_name: str | None) -> dict[str, Any]:
             raise _refuse("a record table entry does not match its row")
         if entry["context_id"] is not None:
             try:
-                _identifier(entry["context_id"], "context id", "RECORD_INVALID")
+                check_identifier(entry["context_id"], "context id", "RECORD_INVALID")
             except GovernanceRefusal as refusal:
                 raise _refuse("a context id is malformed") from refusal
-        reason = entry["reason"]
-        if type(reason) is not str or not reason.strip() or len(reason) > MAX_REASON_CHARS or scan_secrets(reason):
-            raise _refuse("a reason is malformed or looks like a credential")
+        try:
+            validate_reason(entry["reason"])
+        except GovernanceRefusal as refusal:
+            raise _refuse("a reason is malformed or looks like a credential") from refusal
     counts = manifest["counts"]
     trains = sum(1 for name in row_split.values() if name == "train")
     if (type(counts) is not dict or set(counts) != _COUNT_KEYS or not all(_is_int(counts[key]) and counts[key] >= 0 for key in _COUNT_KEYS)
@@ -391,8 +392,10 @@ def write_bundle(root: Path, bundle: TrainingBundle) -> tuple[Path, bool]:
     if root.is_symlink():
         raise BundleRefusal("ROOT_INVALID", "the bundle root must not be a symlink")
     existed = root.exists()
+    if existed and not root.is_dir():
+        raise BundleRefusal("ROOT_INVALID", "the bundle root exists and is not a directory")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if existed and (not root.is_dir() or stat.S_IMODE(root.stat().st_mode) & 0o077):
+    if existed and stat.S_IMODE(root.stat().st_mode) & 0o077:
         # never chmod a directory that is not ours: refuse one that others could read
         raise BundleRefusal("ROOT_INVALID", "the bundle root must be a directory that only its owner can access (0700)")
     final = root / bundle.bundle_id

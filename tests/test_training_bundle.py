@@ -368,3 +368,19 @@ def test_the_split_record_is_not_trusted_by_the_build() -> None:
 def test_the_bundle_id_is_a_fixed_value_for_fixed_inputs() -> None:
     # a golden value: it must not depend on the process, the hash seed or the platform
     assert make().bundle_id == "bundle-235e3fc1b685518a4ef8f2b34c5a992d"
+
+
+def test_the_build_checks_reasons_and_a_file_as_root_is_a_closed_refusal(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    split, _ = governed()
+    leak = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
+    for bad in ("key " + leak, "x\x00y", " "):
+        broken = type(split)((replace(split.records[0], reason=bad), *split.records[1:]), split.duplicate_groups, split.seed, split.validation_fraction)
+        with pytest.raises(GovernanceRefusal):
+            build_bundle(broken, spec(), not_adopted=0)
+    afile = tmp_path / "afile"
+    afile.write_text("x")
+    with pytest.raises(BundleRefusal) as caught:
+        write_bundle(afile, make())
+    assert caught.value.code == "ROOT_INVALID"

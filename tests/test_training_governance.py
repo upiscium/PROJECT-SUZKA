@@ -248,3 +248,9 @@ def test_the_scan_labels_are_the_closed_set_and_the_scan_stays_fast_on_long_inpu
     for text in ("a." * 8000, "https://" + "a" * 8000, "Bearer " + "a" * 8000, "password = " + "x" * 8000):
         scan_secrets(text)
     assert time.monotonic() - started < 5.0  # no catastrophic backtracking (measured well under a second)
+
+
+def test_a_reason_with_a_lone_surrogate_or_nul_is_a_closed_refusal() -> None:
+    for reason in ("note \ud800", "a\x00b", "   "):
+        assert code_of(parse_adoption_list, {"schema": 1, "adopted": [{"episode_id": "a", "reason": reason}]}) == "ADOPTION_LIST_INVALID"
+    assert gov.validate_reason("川沿いの散歩の記録") == "川沿いの散歩の記録"
