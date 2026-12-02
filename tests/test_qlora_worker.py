@@ -135,10 +135,21 @@ def test_an_unexpected_error_prints_only_its_type_never_record_text(tmp_path: Pa
 
 
 def test_the_environment_report_has_no_model_and_names_what_a_real_job_needs(capsys: pytest.CaptureFixture[str]) -> None:
-    assert worker.run(["--check-environment", "--model-id", "google/gemma-4-12B-it", "--revision", REVISION]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert set(report) == {"offline", "libraries", "cuda", "hf_cache"} and "torch" in report["libraries"]
-    assert report["hf_cache"] == {"snapshot_present": report["hf_cache"]["snapshot_present"]}
+    previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # before torch.cuda is first touched: no CUDA context on a shared GPU
+    try:
+        assert worker.run(["--check-environment", "--model-id", "google/gemma-4-12B-it", "--revision", REVISION]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert worker.run(["--check-environment"]) == 0
+        bare = json.loads(capsys.readouterr().out)
+    finally:
+        if previous is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = previous
+    assert set(report) == {"offline", "libraries", "cuda", "hf_cache"} and report["cuda"] == {"device": None}
+    assert isinstance(report["libraries"]["torch"], str) and not report["libraries"]["torch"].startswith("missing")
+    assert isinstance(report["hf_cache"]["snapshot_present"], bool) and bare["hf_cache"] is None
 
 
 # ------------------------------------------------------------------------------------ the command
@@ -155,9 +166,11 @@ def test_the_command_has_no_shell_and_only_an_allow_listed_environment(tmp_path:
     assert list(command.argv)[:3] == ["/usr/bin/python3", "-m", "suzka.learning.qlora_worker"]
     assert "--backend" in command.argv and "fixture" in command.argv and all(isinstance(a, str) for a in command.argv)
     environment = dict(command.env)
-    assert set(environment) == {"PATH", "LD_LIBRARY_PATH", *FIXED, "HF_HOME", "PYTHONPATH", "CUDA_VISIBLE_DEVICES"}
+    assert set(environment) == {"PATH", "LD_LIBRARY_PATH", *FIXED, "HF_HOME", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "HOME", "TRITON_CACHE_DIR"}
     assert environment["HF_HUB_OFFLINE"] == "1" and environment["TRANSFORMERS_OFFLINE"] == "1" and environment["HF_HOME"] == str(tmp_path / "hf")
-    assert not any(secret in environment for secret in ("ANTHROPIC_API_KEY", "GITHUB_TOKEN", "HTTPS_PROXY", "HOME"))
+    assert not any(secret in environment for secret in ("ANTHROPIC_API_KEY", "GITHUB_TOKEN", "HTTPS_PROXY"))
+    assert environment["HOME"] == str(tmp_path / "jobs" / job.job_id) != "/home/u"  # the parent's HOME is not inherited
+    assert environment["TRITON_CACHE_DIR"] == str(tmp_path / "jobs" / job.job_id / "triton")
     assert training_environment(ROOT, tmp_path)["PYTHONPATH"] == str(ROOT)
     with pytest.raises(ValueError):
         training_command(ROOT, tmp_path, backend="magic")
@@ -214,3 +227,124 @@ def test_the_real_backend_degrades_safely_where_it_cannot_run(tmp_path: Path) ->
     assert not (tmp_path / "jobs" / job_id / "result.json").exists()
     assert "refused" in (tmp_path / "jobs" / job_id / "stderr.log").read_text()
     assert sys.executable
+
+
+
+# --------------------------------------------------------------- review follow-up (PR #529): the encoding
+
+
+class FakeProcessor:
+    """Behaves like Gemma 4's processor in the two ways that broke the first version, found on the real one: it
+    returns ``input_ids`` as ``list[list[int]]``, and its generation prompt is NOT a prefix of the full conversation
+    (it ends in an empty thought channel, tokens 90-93, that the conversation does not contain)."""
+
+    chat_template = "yes"
+
+    def apply_chat_template(self, messages: list[dict[str, Any]], add_generation_prompt: bool = False, tokenize: bool = True,
+                            return_dict: bool = True, enable_thinking: bool | None = None, **_kw: Any) -> dict[str, Any]:
+        assert tokenize and return_dict and enable_thinking is False  # the serving side's setting
+        text = lambda message: [ord(c) for c in message["content"][0]["text"]]  # noqa: E731
+        ids = [1, 10, *text(messages[0]), 11, 12]
+        if add_generation_prompt:
+            return {"input_ids": [[*ids, 90, 91, 92, 93]]}
+        return {"input_ids": [[*ids, *text(messages[1]), 11, 13]]}
+
+
+def test_the_example_is_the_served_prompt_plus_the_answer_with_the_loss_on_the_answer_only() -> None:
+    row = {"input": "ab", "output": "xyz"}
+    example = worker._encode(FakeProcessor(), row, 2048)  # noqa: SLF001
+    ids, labels = example["input_ids"][0].tolist(), example["labels"][0].tolist()
+    assert example["input_ids"].shape == example["labels"].shape == example["attention_mask"].shape == (1, 15)  # 10 prompt tokens + 5 answer tokens
+    prompt = [1, 10, 97, 98, 11, 12, 90, 91, 92, 93]  # exactly what the serving side generates after, thought channel included
+    assert ids[: len(prompt)] == prompt and labels[: len(prompt)] == [-100] * len(prompt)
+    assert labels[len(prompt):] == ids[len(prompt):]  # the answer part is trained on as it is
+    assert [i for i, label in zip(ids, labels, strict=True) if label != -100] == [120, 121, 122, 11, 13]  # answer + end of turn
+
+
+def test_a_short_answer_is_never_all_masked_and_a_prompt_that_fills_the_window_is_refused() -> None:
+    example = worker._encode(FakeProcessor(), {"input": "a", "output": "b"}, 2048)  # noqa: SLF001
+    assert any(label != -100 for label in example["labels"][0].tolist())
+    with pytest.raises(worker.WorkerRefusal) as caught:
+        worker._encode(FakeProcessor(), {"input": "a" * 50, "output": "b"}, 20)  # noqa: SLF001
+    assert caught.value.code == "ROW_TOO_LONG"
+    cut = worker._encode(FakeProcessor(), {"input": "a", "output": "b" * 50}, 14)  # noqa: SLF001 - a long answer loses its TAIL
+    assert cut["input_ids"].shape == (1, 14) and cut["input_ids"][0].tolist()[:10] == [1, 10, 97, 11, 12, 90, 91, 92, 93, 98]  # 9 prompt + 5 answer tokens
+
+
+def test_split_example_and_ids_refuse_what_they_cannot_serve_faithfully() -> None:
+    assert worker.split_example([1, 2, 3], [1, 2, 3, 7, 8]) == ([1, 2, 3], [7, 8])  # a prompt that IS a prefix
+    assert worker.split_example([1, 2, 3, 90, 91], [1, 2, 3, 7, 8]) == ([1, 2, 3, 90, 91], [7, 8])
+    for prompt, full in (([1, 2], [9, 9, 9]), ([1, 2, 3], [1, 2, 3]), ([1, 2, *range(50, 80)], [1, 2, 7])):
+        with pytest.raises(worker.WorkerRefusal) as caught:
+            worker.split_example(prompt, full)
+        assert caught.value.code == "UNSUPPORTED_TEMPLATE", (prompt, full)
+
+    class Tensorish:
+        def tolist(self) -> list[int]:
+            return [5, 6]
+
+    assert worker._ids({"input_ids": [[1, 2, 3]]}) == [1, 2, 3] and worker._ids({"input_ids": Tensorish()}) == [5, 6]  # noqa: SLF001
+    assert worker._ids([4, 5]) == [4, 5]  # noqa: SLF001
+    for bad in ({"input_ids": [[1], [2]]}, {"input_ids": []}, {"input_ids": [["a"]]}, {"input_ids": [[]]}):
+        with pytest.raises(worker.WorkerRefusal):
+            worker._ids(bad)  # noqa: SLF001
+
+
+def test_a_plain_checkpoint_without_a_chat_template_uses_the_completion_format() -> None:
+    class Tokenizer:
+        def __call__(self, text: str) -> dict[str, list[int]]:
+            return {"input_ids": [ord(c) for c in text]}
+
+    class Plain:
+        tokenizer = Tokenizer()
+
+    example = worker._encode(Plain(), {"input": "ab", "output": "xy"}, 2048)  # noqa: SLF001
+    ids, labels = example["input_ids"][0].tolist(), example["labels"][0].tolist()
+    trained = [i for i, label in zip(ids, labels, strict=True) if label != -100]
+    assert "".join(chr(i) for i in trained).startswith("xy") and len(trained) >= 2  # the answer (and the end marker), not the prompt
+
+
+def test_the_lora_targets_are_the_language_models_linear_layers_only() -> None:
+    def named(kind: str) -> Any:
+        return type(kind, (), {})()
+
+    class Model:
+        def named_modules(self) -> list[tuple[str, Any]]:
+            return [
+                ("model.language_model.layers.0.self_attn.q_proj", named("Linear4bit")),
+                ("model.language_model.layers.0.mlp.down_proj", named("Linear4bit")),
+                ("model.language_model.layers.0.input_layernorm", named("RMSNorm")),
+                ("model.vision_tower.encoder.0.proj", named("Linear")),
+                ("model.audio_tower.proj", named("Linear")),
+                ("model.language_model.lm_head", named("Linear")),
+            ]
+
+    assert worker._language_model_targets(Model()) == [  # noqa: SLF001
+        "model.language_model.layers.0.self_attn.q_proj", "model.language_model.layers.0.mlp.down_proj",
+    ]
+
+    class TextOnly:
+        def named_modules(self) -> list[tuple[str, Any]]:
+            return [("model.layers.0.q_proj", named("Linear"))]
+
+    assert worker._language_model_targets(TextOnly()) == "all-linear"  # noqa: SLF001
+
+
+def test_the_real_gemma_processor_gives_consistent_shapes_and_the_served_prompt_where_it_is_cached() -> None:
+    root = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+    if not (root / "models--google--gemma-4-12B-it" / "snapshots" / REVISION).is_dir():
+        pytest.skip("the Gemma 4 snapshot is not in the Hugging Face cache (the lab host has it)")
+    try:
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained("google/gemma-4-12B-it", revision=REVISION, local_files_only=True)
+    except Exception:  # noqa: BLE001 - not loadable here: not this test's business
+        pytest.skip("the processor cannot be loaded here")
+    example = worker._encode(processor, {"input": "こんにちは。", "output": "はい。"}, 2048)  # noqa: SLF001
+    assert example["input_ids"].shape == example["labels"].shape and example["input_ids"].shape[0] == 1
+    served = processor.apply_chat_template(
+        [{"role": "user", "content": [{"type": "text", "text": "こんにちは。"}]}],
+        add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False,
+    )["input_ids"][0]
+    masked = int((example["labels"][0] == -100).sum())
+    assert example["input_ids"][0].tolist()[:masked] == list(served) and masked < example["input_ids"].shape[1]

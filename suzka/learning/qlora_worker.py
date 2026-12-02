@@ -21,8 +21,16 @@ Backends:
   (``AutoModelForImageTextToText`` / ``AutoProcessor``), the chat template for (user, assistant) pairs with the loss
   on the assistant tokens, and OFFLINE only (the base model must already be in the Hugging Face cache at the pinned
   revision).  It is exercised on a real GPU only by the lab run (21d): the tests cover everything around it.
+  The example is ``prompt + answer`` where the prompt is the chat template WITH the generation prompt, exactly what the
+  serving side feeds the model (Gemma 4's ends in an empty thought channel) and the answer is what the template adds
+  after their shared prefix (the reply and its end-of-turn): ``split_example``.  Experiments on the real processor
+  found that ``apply_chat_template`` returns ``list[list[int]]`` and that the generation prompt is NOT a prefix of the
+  full conversation; both are handled and tested.
 * ``fixture``: trains nothing and writes a tiny stand-in adapter, marked ``"backend": "fixture"`` in the result, which
   ``validate_result`` refuses unless the caller opts in.  It exists to test the runner, the result and the import.
+
+Importing this module imports ``suzka.learning`` (and so torch) before ``signal`` handlers exist: a SIGTERM in that
+window ends the process with -15, which the runner treats the same as 143 for a job whose cancel was requested.
 
 No wall-clock enters the manifest or the bundle; the result's ``seconds`` is the job's own measure.
 """
@@ -148,6 +156,91 @@ def check_environment(model_id: str | None = None, revision: str | None = None) 
     return report
 
 
+MAX_TEMPLATE_TAIL: Final = 16  # tokens a generation prompt may add after the shared prefix (Gemma 4: an empty thought channel)
+
+
+def _ids(output: Any) -> list[int]:
+    """The token ids of ONE conversation from ``apply_chat_template`` / a tokenizer: a ``list[int]``.
+
+    A processor returns ``input_ids`` as ``list[list[int]]`` (a batch of one), a tokenizer may return a tensor or a
+    flat list; anything that is not exactly one sequence is refused."""
+
+    ids = output["input_ids"] if not isinstance(output, list) else output
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if ids and isinstance(ids[0], list):
+        if len(ids) != 1:
+            raise WorkerRefusal("UNSUPPORTED_TEMPLATE")
+        ids = ids[0]
+    if not ids or not all(isinstance(item, int) for item in ids):
+        raise WorkerRefusal("UNSUPPORTED_TEMPLATE")
+    return [int(item) for item in ids]
+
+
+def split_example(prompt_ids: Sequence[int], full_ids: Sequence[int]) -> tuple[list[int], list[int]]:
+    """(the prompt part, the answer part) of one training example, matching what the SERVING side feeds the model.
+
+    The serving side generates after ``prompt_ids`` (the chat template with the generation prompt); the answer
+    tokens, and the end-of-turn that follows them, are what ``full_ids`` (the template with the assistant turn) holds
+    AFTER the prefix it shares with ``prompt_ids``.  The example is ``prompt_ids + answer``: the prompt exactly as
+    served (Gemma 4's generation prompt ends in an empty thought channel that the full conversation does not
+    contain), then the answer.  Refused (``UNSUPPORTED_TEMPLATE``) if the two do not share a prefix, if the prompt
+    adds more than ``MAX_TEMPLATE_TAIL`` tokens after it, or if there is no answer token."""
+
+    common = 0
+    for left, right in zip(prompt_ids, full_ids, strict=False):
+        if left != right:
+            break
+        common += 1
+    answer = list(full_ids[common:])
+    if common == 0 or not answer or len(prompt_ids) - common > MAX_TEMPLATE_TAIL:
+        raise WorkerRefusal("UNSUPPORTED_TEMPLATE")
+    return list(prompt_ids), answer
+
+
+def _encode(processor: Any, row: Mapping[str, str], max_len: int) -> dict[str, Any]:
+    """Token ids and labels for one (input, output) pair: ``prompt + answer``, the loss on the answer tokens only."""
+
+    import torch
+
+    user = [{"role": "user", "content": [{"type": "text", "text": row["input"]}]}]
+    both = [*user, {"role": "assistant", "content": [{"type": "text", "text": row["output"]}]}]
+    if getattr(processor, "chat_template", None):
+        prompt_ids = _ids(processor.apply_chat_template(
+            user, add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False))
+        full_ids = _ids(processor.apply_chat_template(both, tokenize=True, return_dict=True, enable_thinking=False))
+    else:  # a plain checkpoint: the legacy completion format
+        from suzka.learning.dream_dataset_generator import DreamDatasetRecord, format_training_text
+
+        tokenizer = getattr(processor, "tokenizer", processor)
+        prompt_ids = _ids(tokenizer(f"ユーザー: {row['input']}\n私: "))
+        full_ids = _ids(tokenizer(format_training_text(DreamDatasetRecord(row["input"], row["output"]))))
+    prompt, answer = split_example(prompt_ids, full_ids)
+    if len(prompt) >= max_len:
+        raise WorkerRefusal("ROW_TOO_LONG")  # not even one answer token fits: never an all-masked row
+    ids = (prompt + answer)[:max_len]  # a long answer loses its tail (and the end-of-turn), never its start
+    labels = [-100] * len(prompt) + ids[len(prompt):]
+    return {
+        "input_ids": torch.tensor([ids]), "labels": torch.tensor([labels]),
+        "attention_mask": torch.ones(1, len(ids), dtype=torch.long),
+    }
+
+
+def _batch(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value.to("cuda") for key, value in item.items()}
+
+
+def _language_model_targets(model: Any) -> Any:
+    """The LoRA targets: the language model's linear layers only (not a vision / audio tower, which a text-only
+    training never reaches), or ``"all-linear"`` for a model with no ``language_model`` module."""
+
+    names = [
+        name for name, module in model.named_modules()
+        if "language_model" in name and type(module).__name__ in ("Linear", "Linear4bit", "Linear8bitLt") and not name.endswith("lm_head")
+    ]
+    return names or "all-linear"
+
+
 class QloraBackend:
     """The real backend.  Not exercised on a GPU by the tests (the lab run, 21d, does); see the module docstring."""
 
@@ -164,7 +257,7 @@ class QloraBackend:
         if not torch.cuda.is_available():
             raise WorkerRefusal("NO_CUDA")
         try:
-            from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+            from peft import LoraConfig, get_peft_model
             from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
         except Exception as error:  # noqa: BLE001
             raise WorkerRefusal("ENVIRONMENT_MISSING") from error
@@ -175,27 +268,33 @@ class QloraBackend:
         accumulation = int(parameters.get("gradient_accumulation_steps", 8))
         if int(parameters.get("per_device_batch_size", 1)) != 1:
             raise WorkerRefusal("UNSUPPORTED_BATCH")  # one example per micro-step; the accumulation is the batch
+        if not train_rows:
+            raise WorkerRefusal("NO_TRAINING_ROWS")
         seed = int(manifest["seed"])
         random.seed(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
         torch.cuda.reset_peak_memory_stats()
         processor = AutoProcessor.from_pretrained(tokenizer_ref["id"], revision=tokenizer_ref["revision"], local_files_only=True)
+        examples = [_encode(processor, row, max_len) for row in train_rows]  # a row that cannot be encoded refuses BEFORE the model loads
+        validation = [_encode(processor, row, max_len) for row in validation_rows]
         quantization = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16,
         )
-        model = AutoModelForImageTextToText.from_pretrained(
+        base_model = AutoModelForImageTextToText.from_pretrained(
             base["id"], revision=base["revision"], quantization_config=quantization, device_map={"": 0},
-            torch_dtype=torch.bfloat16, local_files_only=True,
+            dtype=torch.bfloat16, local_files_only=True,
         )
-        model.config.use_cache = False
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-        model = get_peft_model(model, LoraConfig(
+        base_model.config.use_cache = False
+        # What ``prepare_model_for_kbit_training`` does, WITHOUT its cast of every bf16 parameter to fp32 (a ~1B-parameter
+        # tied embedding and the vision / audio towers would cost gigabytes): checkpointing, input grads, bf16 autocast.
+        base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        base_model.enable_input_require_grads()
+        model: Any = get_peft_model(base_model, LoraConfig(
             r=int(parameters.get("r", 16)), lora_alpha=int(parameters.get("lora_alpha", 32)),
-            lora_dropout=float(parameters.get("lora_dropout", 0.05)), target_modules="all-linear", bias="none", task_type="CAUSAL_LM",
+            lora_dropout=float(parameters.get("lora_dropout", 0.05)), target_modules=_language_model_targets(base_model),
+            bias="none", task_type="CAUSAL_LM",
         ))
-        examples = [_encode(processor, row, max_len) for row in train_rows]
-        validation = [_encode(processor, row, max_len) for row in validation_rows]
         trainable = [p for p in model.parameters() if p.requires_grad]
         try:
             import bitsandbytes as bnb
@@ -204,6 +303,13 @@ class QloraBackend:
         except Exception as error:  # noqa: BLE001
             raise WorkerRefusal("ENVIRONMENT_MISSING") from error
 
+        def forward_loss(item: Mapping[str, Any]) -> Any:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = model(**_batch(item)).loss
+            if not bool(torch.isfinite(loss)):
+                raise WorkerRefusal("NON_FINITE_LOSS")  # never step on NaN: the weights would be lost hours before the end
+            return loss
+
         def mean_loss(items: Sequence[Mapping[str, Any]]) -> float:
             model.eval()
             total = 0.0
@@ -211,7 +317,7 @@ class QloraBackend:
                 for item in items:
                     if should_stop():
                         raise Stopped
-                    total += float(model(**_batch(item)).loss)
+                    total += float(forward_loss(item))
             model.train()
             return total / max(1, len(items))
 
@@ -226,12 +332,11 @@ class QloraBackend:
             for _ in range(accumulation):
                 if should_stop():
                     raise Stopped
-                index = order[cursor % len(order)]
+                loss = forward_loss(examples[order[cursor % len(order)]]) / accumulation
                 cursor += 1
-                loss = model(**_batch(examples[index])).loss / accumulation
                 loss.backward()
                 step_loss += float(loss)
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             if step == 0:
@@ -242,32 +347,6 @@ class QloraBackend:
         return TrainOutcome(
             max_steps, first, last, before, after, int(torch.cuda.max_memory_allocated()), int(torch.cuda.max_memory_reserved()),
         )
-
-
-def _encode(processor: Any, row: Mapping[str, str], max_len: int) -> dict[str, Any]:
-    """Token ids and labels for one (input, output) pair: the loss is on the assistant tokens only."""
-
-    import torch
-
-    user = [{"role": "user", "content": [{"type": "text", "text": row["input"]}]}]
-    both = [*user, {"role": "assistant", "content": [{"type": "text", "text": row["output"]}]}]
-    if getattr(processor, "chat_template", None):
-        prompt_ids = processor.apply_chat_template(user, add_generation_prompt=True, tokenize=True, return_dict=True)["input_ids"]
-        full_ids = processor.apply_chat_template(both, tokenize=True, return_dict=True)["input_ids"]
-        prompt_len = len(prompt_ids)
-    else:  # a plain checkpoint: the legacy completion format
-        from suzka.learning.dream_dataset_generator import DreamDatasetRecord, format_training_text
-
-        tokenizer = getattr(processor, "tokenizer", processor)
-        full_ids = tokenizer(format_training_text(DreamDatasetRecord(row["input"], row["output"])))["input_ids"]
-        prompt_len = len(tokenizer(f"ユーザー: {row['input']}\n私: ")["input_ids"])
-    full_ids = list(full_ids)[:max_len]
-    labels = [-100] * min(prompt_len, len(full_ids)) + full_ids[prompt_len:]
-    return {"input_ids": torch.tensor([full_ids]), "labels": torch.tensor([labels]), "attention_mask": torch.ones(1, len(full_ids), dtype=torch.long)}
-
-
-def _batch(item: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: value.to("cuda") for key, value in item.items()}
 
 
 # ------------------------------------------------------------------------------------------------ run
@@ -306,8 +385,7 @@ def run(argv: Sequence[str] | None = None, *, backends: Mapping[str, Backend] | 
     def request_stop(_signum: int, _frame: Any) -> None:
         stop["flag"] = True
 
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
+    previous_handlers = {number: signal.signal(number, request_stop) for number in (signal.SIGTERM, signal.SIGINT)}
     started = time.monotonic()
     try:
         try:
@@ -343,6 +421,9 @@ def run(argv: Sequence[str] | None = None, *, backends: Mapping[str, Backend] | 
     except BaseException as error:  # noqa: BLE001 - only the TYPE is printed: a traceback could quote record text
         print(f"qlora_worker: failed: {type(error).__name__}", file=sys.stderr)
         return EXIT_FAILED
+    finally:  # an in-process caller (a test) gets its own handlers back
+        for number, handler in previous_handlers.items():
+            signal.signal(number, handler)
 
 
 if __name__ == "__main__":

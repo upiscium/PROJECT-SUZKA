@@ -201,3 +201,24 @@ def test_the_file_table_is_bounded_and_the_total_must_add_up(tmp_path: Path) -> 
         result_path.write_bytes(tr.canonical(data))
 
     assert refused(tmp_path / "3", manifest, tamper=empty) == "ADAPTER_INVALID"
+
+
+def test_a_real_run_must_report_its_peak_vram_and_validation_losses_and_the_rank_default_applies(tmp_path: Path) -> None:
+    manifest = manifest_of(tmp_path)
+    assert refused(tmp_path / "1", manifest, overrides={"resources": {"peak_allocated_bytes": None, "peak_reserved_bytes": None, "seconds": 1.0}}) == "RESULT_INVALID"
+    ok_fixture = make_job(tmp_path / "2", manifest, backend="fixture", resources={"peak_allocated_bytes": None, "peak_reserved_bytes": None, "seconds": 1.0})
+    validate_result(ok_fixture[0], ok_fixture[1], job_id=JOB, bundle_manifest=manifest, allow_fixture=True)  # a fixture has none
+    assert refused(tmp_path / "3", manifest, overrides={"validation": {"before": None, "after": 1.0, "rows": manifest["counts"]["validation"]}}) == "RESULT_INVALID"
+    assert refused(tmp_path / "4", manifest, overrides={"validation": {"before": 1.0, "after": 1.0, "rows": True}}) == "RESULT_MISMATCH"
+    no_rank = dict(manifest)
+    no_rank["hyperparameters"] = {k: v for k, v in manifest["hyperparameters"].items() if k != "r"}
+    result_path, adapter = make_job(tmp_path / "5", no_rank, hyperparameters=no_rank["hyperparameters"])
+    validate_result(result_path, adapter, job_id=JOB, bundle_manifest=no_rank)  # the config has r = 16 = the worker's default
+    (adapter / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "base_model_name_or_path": manifest["base_model"]["id"], "r": 4}))
+    data = json.loads(result_path.read_bytes())
+    files = describe_adapter(adapter)
+    data["adapter"] = {"files": files, "total_bytes": sum(item["bytes"] for item in files.values())}
+    result_path.write_bytes(tr.canonical(data))
+    with pytest.raises(ResultRefusal) as caught:
+        validate_result(result_path, adapter, job_id=JOB, bundle_manifest=no_rank)
+    assert caught.value.code == "RESULT_MISMATCH"  # without a stated r the default 16 still has to match: 4 does not

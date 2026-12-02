@@ -3,7 +3,7 @@
 ``training_command(...)`` returns a ``CommandFor`` (see ``training_job_runner``): argv is
 ``python -m suzka.learning.qlora_worker --bundle <dir> --job-id <id> --backend <name>`` with NO shell, and the child's
 whole environment is built here from a short allow-list, so the worker never inherits the API's secrets, tokens or
-proxies.  The Hugging Face cache is explicit and OFFLINE is forced (a training job never reaches the network).
+proxies; ``HOME`` and the Triton cache point into the job's own private directory.  The Hugging Face cache is explicit and OFFLINE is forced (a training job never reaches the network).
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ FIXED: Final = {
 
 def training_environment(
     repo_root: Path, hf_home: Path, parent: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None,
+    job_dir: Path | None = None,
 ) -> dict[str, str]:
     """The child's whole environment: the allow-listed inherited names, the fixed offline settings, the explicit
     cache and import path, then ``extra`` (e.g. ``CUDA_VISIBLE_DEVICES``).  Nothing else of the parent's is passed."""
@@ -39,6 +40,9 @@ def training_environment(
     environment.update(FIXED)
     environment["HF_HOME"] = str(hf_home)
     environment["PYTHONPATH"] = str(repo_root)
+    if job_dir is not None:  # libraries that write caches (triton, matplotlib, ...) write them inside the job's own private directory
+        environment["HOME"] = str(job_dir)
+        environment["TRITON_CACHE_DIR"] = str(job_dir / "triton")
     environment.update(extra or {})
     return environment
 
@@ -55,7 +59,7 @@ def training_command(
         argv = [interpreter, "-m", "suzka.learning.qlora_worker", "--bundle", str(bundle_dir), "--job-id", job.job_id, "--backend", backend]
         if backend == "fixture" and fixture_step_seconds:
             argv += ["--fixture-step-seconds", str(fixture_step_seconds)]
-        return JobCommand(argv, training_environment(repo_root, hf_home, parent_environment, extra_environment))
+        return JobCommand(argv, training_environment(repo_root, hf_home, parent_environment, extra_environment, job_dir))
 
     return command_for
 

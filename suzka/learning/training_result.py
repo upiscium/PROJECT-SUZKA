@@ -12,6 +12,10 @@ and the importer (21c-2) that trusts it use the same rules:
 * a ``fixture`` result (a worker that trained nothing) is accepted only when the caller says so: a mocked job can
   never be mistaken for a real one (#323: "a mocked GPU job is not equivalent").
 
+A limit that is by design: a FORGERY that is consistent (digests and config rewritten together) is not caught here;
+this module checks that the result, the adapter and the bundle agree, not who wrote them.  The importer (21c-2) adds
+the check of the weights file itself (the safetensors header: tensor names and shapes).
+
 Pure code plus reads of the result and adapter files.  No model, no GPU, no record text.
 """
 
@@ -32,6 +36,7 @@ BACKENDS: Final = ("qlora", "fixture")
 MAX_RESULT_BYTES: Final = 64 * 1024
 MAX_ADAPTER_BYTES: Final = 2 * 1024 * 1024 * 1024
 MAX_ADAPTER_FILES: Final = 16
+DEFAULT_RANK: Final = 16  # the worker's rank when the bundle's hyperparameters do not name one
 REQUIRED_FILES: Final = ("adapter_config.json", "adapter_model.safetensors")
 _FILE_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,127}")
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
@@ -151,8 +156,12 @@ def validate_result(
     first, last = _finite(losses["first"], "first loss"), _finite(losses["last"], "last loss")
     before = None if validation["before"] is None else _finite(validation["before"], "validation before")
     after = None if validation["after"] is None else _finite(validation["after"], "validation after")
-    if validation["rows"] != bundle_manifest["counts"]["validation"]:
+    if type(validation["rows"]) is not int or validation["rows"] != bundle_manifest["counts"]["validation"]:
         raise ResultRefusal("RESULT_MISMATCH", "the validation row count differs from the bundle's")
+    if validation["rows"] > 0 and (validation["before"] is None or validation["after"] is None):
+        raise ResultRefusal("RESULT_INVALID", "validation losses are missing although the bundle has validation rows")
+    if data["backend"] == "qlora" and (resources["peak_allocated_bytes"] is None or resources["peak_reserved_bytes"] is None):
+        raise ResultRefusal("RESULT_INVALID", "a real run must report its peak VRAM (the measurement 21d exists to take)")
     seconds = _finite(resources["seconds"], "seconds")
     if seconds < 0:
         raise ResultRefusal("RESULT_INVALID", "seconds is negative")
@@ -188,6 +197,8 @@ def _check_adapter(
         path = adapter_dir / name
         if path.is_symlink() or not path.is_file():
             raise ResultRefusal("ADAPTER_INVALID", f"{name} is not a regular file")
+        if path.stat().st_size > MAX_ADAPTER_BYTES:  # before hashing a huge file
+            raise ResultRefusal("ADAPTER_INVALID", f"{name} is above the size limit")
         digest, size = hash_file(path)
         if digest != meta["sha256"] or size != meta["bytes"]:
             raise ResultRefusal("ADAPTER_INVALID", f"{name} does not match the result")
@@ -203,7 +214,7 @@ def _check_adapter(
         raise ResultRefusal("ADAPTER_INVALID", "adapter_config.json is not a LoRA config")
     if config.get("base_model_name_or_path") != bundle_manifest["base_model"]["id"]:
         raise ResultRefusal("RESULT_MISMATCH", "the adapter was trained on another base model")
-    if config.get("r") != bundle_manifest["hyperparameters"].get("r", config.get("r")):
+    if config.get("r") != bundle_manifest["hyperparameters"].get("r", DEFAULT_RANK):  # the worker trains with 16 when r is absent
         raise ResultRefusal("RESULT_MISMATCH", "the adapter's LoRA rank differs from the bundle's")
     return checked
 
