@@ -61,8 +61,7 @@ def test_the_same_inputs_give_the_same_bundle_and_no_clock_enters_the_manifest()
     first, second = make(), make()
     assert first.bundle_id == second.bundle_id and first.files == second.files and first.manifest == second.manifest
     assert first.bundle_id.startswith("bundle-") and len(first.bundle_id) == len("bundle-") + 32
-    text = json.dumps(first.manifest)
-    assert "created" not in text and "time" not in text and "date" not in text
+    assert set(first.manifest) == tb._MANIFEST_KEYS  # noqa: SLF001 - exactly the keys the verifier knows: no time field
     counts = first.manifest["counts"]
     assert counts["adopted"] == 12 and counts["not_adopted"] == 2 and counts["train"] + counts["validation"] == 12
 
@@ -212,3 +211,160 @@ def test_the_split_files_hold_no_content_group_in_both(tmp_path: Path) -> None:
     assert manifest["counts"]["duplicate_groups"] == 2
     texts = {name: {(r["input"], r["output"]) for r in read_rows(directory, name)} for name in ("train", "validation")}
     assert not (texts["train"] & texts["validation"])
+
+
+# --------------------------------------------------------------------- review follow-up (PR #527)
+
+
+def _resign(directory: Path, mutate: Any) -> Path:
+    """Change the manifest and recompute its id and digest: what an attacker (or a bug) who re-signs can do."""
+
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    mutate(manifest)
+    body = {key: value for key, value in manifest.items() if key not in ("manifest_sha256", "bundle_id")}
+    manifest["bundle_id"] = "bundle-" + tb._sha256(tb.canonical(body))[:32]  # noqa: SLF001
+    manifest["manifest_sha256"] = tb._sha256(tb.canonical({k: v for k, v in manifest.items() if k != "manifest_sha256"}))  # noqa: SLF001
+    os.chmod(manifest_path, 0o600)
+    manifest_path.write_bytes(tb.canonical(manifest) + b"\n")
+    os.chmod(manifest_path, 0o400)
+    renamed = directory.parent / manifest["bundle_id"]
+    if renamed != directory:
+        directory.rename(renamed)
+    return renamed
+
+
+def _refused_code(directory: Path) -> str:
+    with pytest.raises(BundleRefusal) as caught:
+        verify_bundle(directory)
+    return caught.value.code
+
+
+def test_a_resigned_manifest_cannot_weaken_what_the_build_enforced(tmp_path: Path) -> None:
+    leak = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
+
+    def drop_steps(m: dict[str, Any]) -> None:
+        del m["hyperparameters"]["max_steps"]
+
+    mutations = {
+        "unpinned revision": lambda m: m["base_model"].update(revision="main"),
+        "no max_steps": drop_steps,
+        "wrong content digest": lambda m: m["records"][0].update(content_sha256="0" * 64),
+        "wrong duplicate count": lambda m: m["counts"].update(duplicate_groups=9),
+        "negative not_adopted": lambda m: m["counts"].update(not_adopted=-1),
+        "inspection claim": lambda m: m.update(inspection="x"),
+        "a credential in a reason": lambda m: m["records"][0].update(reason="key " + leak),
+        "a malformed context id": lambda m: m["records"][0].update(context_id="bad id with spaces"),
+        "an extra key": lambda m: m.update(extra=1),
+        "a duplicated table entry": lambda m: m["records"].append(dict(m["records"][0])),
+        "a reordered table": lambda m: m["records"].reverse(),
+        "another split method": lambda m: m["split"].update(method="other"),
+        "a bool seed": lambda m: m.update(seed=True),
+    }
+    for label, mutate in mutations.items():
+        directory = write_bundle(tmp_path / label.replace(" ", "_"), make())[0]
+        resigned = _resign(directory, lambda m: None)
+        verify_bundle(resigned)  # the helper alone keeps a valid bundle valid
+        assert _refused_code(_resign(resigned, mutate)) == "BUNDLE_INVALID", label
+
+
+def test_a_manifest_with_nan_or_absurd_nesting_is_a_closed_refusal(tmp_path: Path) -> None:
+    directory = write_bundle(tmp_path / "a", make())[0]
+    manifest = directory / "manifest.json"
+    os.chmod(manifest, 0o600)
+    manifest.write_bytes(manifest.read_bytes().replace(b'"seed":7', b'"seed":NaN', 1))
+    assert _refused_code(directory) == "BUNDLE_INVALID"
+    manifest.write_bytes(b"[" * 200_000)
+    assert _refused_code(directory) == "BUNDLE_INVALID"
+
+
+def test_line_separator_characters_in_a_record_round_trip(tmp_path: Path) -> None:
+    odd = "前 後 と\u0085です"
+    candidates = [record(i) for i in range(10)]
+    candidates[2] = record(2, user_input=odd, response="応答" + odd)
+    split, not_adopted = govern(candidates, [Adoption(c.episode_id, "r") for c in candidates], seed=5)
+    directory, created = write_bundle(tmp_path / "b", build_bundle(split, spec(), not_adopted=not_adopted))
+    assert created is True
+    for name in ("train.jsonl", "validation.jsonl"):
+        raw = (directory / name).read_bytes().decode()
+        assert " " not in raw and " " not in raw and "\u0085" not in raw
+        assert len(raw.splitlines()) == raw.count("\n")  # a splitlines reader sees one row per record
+    rows = read_rows(directory, "train") + read_rows(directory, "validation")
+    assert any(row["input"] == odd for row in rows)
+
+
+def test_a_forged_bundle_object_cannot_write_outside_the_root(tmp_path: Path) -> None:
+    good = make()
+    for forged in (
+        tb.TrainingBundle(good.bundle_id, good.manifest, {"../evil": b"x", "validation.jsonl": b""}),
+        tb.TrainingBundle("../escape", good.manifest, dict(good.files)),
+        tb.TrainingBundle(good.bundle_id, good.manifest, {**good.files, "extra.jsonl": b"x"}),
+    ):
+        with pytest.raises(BundleRefusal) as caught:
+            write_bundle(tmp_path / "root", forged)
+        assert caught.value.code == "SPEC_INVALID"
+    assert not (tmp_path / "evil").exists() and not (tmp_path / "root").exists()
+
+
+def test_an_existing_root_that_others_can_read_is_refused_not_chmodded(tmp_path: Path) -> None:
+    root = tmp_path / "shared"
+    root.mkdir()
+    os.chmod(root, 0o755)
+    with pytest.raises(BundleRefusal) as caught:
+        write_bundle(root, make())
+    assert caught.value.code == "ROOT_INVALID" and stat.S_IMODE(root.stat().st_mode) == 0o755
+
+
+def test_swapped_files_directories_and_a_failed_verification_leave_nothing_behind(tmp_path: Path) -> None:
+    directory = write_bundle(tmp_path / "a", make())[0]
+    train = directory / "train.jsonl"
+    original = train.read_bytes()
+    os.chmod(train, 0o600)
+    train.unlink()
+    (tmp_path / "elsewhere").write_bytes(original)
+    train.symlink_to(tmp_path / "elsewhere")
+    assert _refused_code(directory) == "BUNDLE_INVALID"  # a symlinked data file
+    train.unlink()
+    train.mkdir()
+    assert _refused_code(directory) == "BUNDLE_INVALID"  # a directory where the file should be
+    train.rmdir()
+    _rewrite_new = directory / "train.jsonl"
+    _rewrite_new.write_bytes(original)
+    os.chmod(_rewrite_new, 0o400)
+    (directory / "sub").mkdir()
+    assert _refused_code(directory) == "BUNDLE_INVALID"  # an extra subdirectory
+    (directory / "sub").rmdir()
+    verify_bundle(directory)
+    root = tmp_path / "b"
+    real = tb.verify_bundle
+
+    def failing(_directory: Path, **_kw: Any) -> dict[str, Any]:
+        raise BundleRefusal("BUNDLE_INVALID", "forced")
+
+    tb.verify_bundle = failing  # type: ignore[assignment]
+    try:
+        with pytest.raises(BundleRefusal):
+            write_bundle(root, make())
+    finally:
+        tb.verify_bundle = real  # type: ignore[assignment]
+    assert list(root.iterdir()) == []  # the temporary directory was removed and nothing was put in place
+
+
+def test_the_split_record_is_not_trusted_by_the_build() -> None:
+    split, _ = governed()
+    first = split.records[0]
+    from dataclasses import replace
+
+    for bad in (replace(first, split="test"), replace(first, content_sha256="0" * 64)):
+        broken = type(split)((bad, *split.records[1:]), split.duplicate_groups, split.seed, split.validation_fraction)
+        with pytest.raises(BundleRefusal) as caught:
+            build_bundle(broken, spec(), not_adopted=0)
+        assert caught.value.code == "SPEC_INVALID"
+    twin = type(split)((*split.records, split.records[0]), split.duplicate_groups, split.seed, split.validation_fraction)
+    with pytest.raises(BundleRefusal):
+        build_bundle(twin, spec(), not_adopted=0)
+
+
+def test_the_bundle_id_is_a_fixed_value_for_fixed_inputs() -> None:
+    # a golden value: it must not depend on the process, the hash seed or the platform
+    assert make().bundle_id == "bundle-235e3fc1b685518a4ef8f2b34c5a992d"

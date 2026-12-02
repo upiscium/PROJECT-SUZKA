@@ -100,7 +100,6 @@ def test_every_credential_class_is_detected_and_reported_by_label_only() -> None
     for label, sample in _samples().items():
         found = scan_secrets(f"これはメモです。{sample} 以上です。")
         assert label in found, (label, found)
-        assert all(sample not in item for item in found)
 
 
 def test_ordinary_text_is_not_flagged() -> None:
@@ -207,3 +206,45 @@ def test_one_refused_record_refuses_the_whole_bundle() -> None:
     # the same pool without the bad record's adoption is fine: exclusion is the default
     result, _ = govern(candidates, adopted(0, 1, 2, 4, 5), seed=3)
     assert len(result.records) == 5
+
+
+# --------------------------------------------------------------------- review follow-up (PR #527)
+
+
+def test_identifiers_and_reasons_are_closed_forms_and_scanned() -> None:
+    credential = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
+    for bad_id in ("../etc/passwd", "has space", "日本語", "-leading", "x" * 201, " "):
+        assert code_of(parse_adoption_list, {"schema": 1, "adopted": [{"episode_id": bad_id, "reason": "r"}]}) == "ADOPTION_LIST_INVALID", bad_id
+    assert code_of(parse_adoption_list, {"schema": 1, "adopted": [{"episode_id": "a", "reason": "   "}]}) == "ADOPTION_LIST_INVALID"
+    assert code_of(parse_adoption_list, {"schema": 1, "adopted": [{"episode_id": "a", "reason": "key " + credential}]}) == "ADOPTION_LIST_INVALID"
+    assert code_of(parse_adoption_list, {"schema": 1.0, "adopted": [{"episode_id": "a", "reason": "r"}]}) == "ADOPTION_LIST_INVALID"
+    assert code_of(inspect_record, CandidateRecord("ok-1", "bad context!", "入力です", "応答です", {})) == "RECORD_INVALID"
+    assert code_of(inspect_record, CandidateRecord("a b", None, "入力です", "応答です", {})) == "RECORD_INVALID"
+    inspect_record(CandidateRecord("experience-0f1e2d3c-aaaa-bbbb-cccc-1234567890ab", "conversation.default", "入力です", "応答です", {}))
+
+
+def test_a_repeated_adoption_refuses_even_without_parsing_the_list() -> None:
+    assert code_of(select_adopted, [record(0), record(1)], [Adoption("episode-000", "r"), Adoption("episode-000", "s")]) == "ADOPTION_LIST_INVALID"
+
+
+def test_text_that_cannot_be_encoded_is_a_refusal_not_an_exception() -> None:
+    assert code_of(inspect_record, record(1, user_input="lone surrogate \ud800 here")) == "RECORD_INVALID"
+
+
+def test_every_invisible_format_character_is_removed_before_the_scan() -> None:
+    key = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
+    for invisible in ("­", "‎", "‪", "⁡", "​", "﻿"):
+        assert "AWS_ACCESS_KEY" in scan_secrets(key[:3] + invisible + key[3:]), repr(invisible)
+
+
+def test_the_scan_labels_are_the_closed_set_and_the_scan_stays_fast_on_long_input() -> None:
+    import time
+
+    labels = {"PRIVATE_KEY_BLOCK", "AWS_ACCESS_KEY", "GITHUB_TOKEN", "SLACK_TOKEN", "GOOGLE_API_KEY", "API_KEY_PREFIX", "JWT",
+              "BEARER_TOKEN", "URL_CREDENTIALS", "SECRET_ASSIGNMENT", "SECRET_ASSIGNMENT_JA", "LONG_HEX"}
+    for sample in _samples().values():
+        assert set(scan_secrets(sample)) <= labels
+    started = time.monotonic()
+    for text in ("a." * 8000, "https://" + "a" * 8000, "Bearer " + "a" * 8000, "password = " + "x" * 8000):
+        scan_secrets(text)
+    assert time.monotonic() - started < 5.0  # no catastrophic backtracking (measured well under a second)

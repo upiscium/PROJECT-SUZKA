@@ -36,7 +36,7 @@ MIN_RECORDS: Final = 2  # at least one training group and one validation group
 DEFAULT_VALIDATION_FRACTION: Final = 0.1
 _ADOPTION_KEYS: Final = frozenset({"schema", "adopted"})
 _ENTRY_KEYS: Final = frozenset({"episode_id", "reason"})
-_ZERO_WIDTH: Final = dict.fromkeys(map(ord, "​‌‍⁠﻿"), None)
+_IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,199}")  # ids end up in the manifest and the files: a closed form
 
 
 class GovernanceRefusal(ValueError):
@@ -99,8 +99,14 @@ class SplitResult:
 
 
 def _bounded_text(value: object, limit: int, what: str) -> str:
-    if type(value) is not str or not value or len(value) > limit or "\x00" in value:
+    if type(value) is not str or not value.strip() or len(value) > limit or "\x00" in value:
         raise GovernanceRefusal("ADOPTION_LIST_INVALID", f"{what} must be a non-empty string of at most {limit} characters")
+    return value
+
+
+def _identifier(value: object, what: str, code: str) -> str:
+    if type(value) is not str or not _IDENTIFIER.fullmatch(value):
+        raise GovernanceRefusal(code, f"{what} must match [A-Za-z0-9][A-Za-z0-9._:-]* (at most {MAX_ID_CHARS} characters)")
     return value
 
 
@@ -117,8 +123,10 @@ def parse_adoption_list(raw: object) -> tuple[Adoption, ...]:
     for entry in entries:
         if type(entry) is not dict or set(entry) != _ENTRY_KEYS:
             raise GovernanceRefusal("ADOPTION_LIST_INVALID", "an entry must be an object with exactly episode_id and reason")
-        episode_id = _bounded_text(entry["episode_id"], MAX_ID_CHARS, "episode_id")
+        episode_id = _identifier(entry["episode_id"], "episode_id", "ADOPTION_LIST_INVALID")
         reason = _bounded_text(entry["reason"], MAX_REASON_CHARS, "reason")
+        if scan_secrets(reason):  # the reason is copied into the manifest: it is text like any other
+            raise GovernanceRefusal("ADOPTION_LIST_INVALID", "a reason looks like a credential")
         if episode_id in seen:
             raise GovernanceRefusal("ADOPTION_LIST_INVALID", "an episode is adopted twice")
         seen.add(episode_id)
@@ -140,7 +148,11 @@ def select_adopted(
             raise GovernanceRefusal("RECORD_INVALID", "two candidates share an episode id")
         by_id[candidate.episode_id] = candidate
     selected: list[tuple[CandidateRecord, str]] = []
+    adopted_ids: set[str] = set()
     for adoption in adoptions:
+        if adoption.episode_id in adopted_ids:
+            raise GovernanceRefusal("ADOPTION_LIST_INVALID", "an episode is adopted twice")
+        adopted_ids.add(adoption.episode_id)
         found = by_id.get(adoption.episode_id)
         if found is None:
             raise GovernanceRefusal("ADOPTED_RECORD_MISSING", "an adopted episode is not among the candidates")
@@ -170,9 +182,10 @@ _SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = tuple(
 
 
 def _normalized(text: str) -> str:
-    """NFKC and no zero-width characters, so a full-width or split spelling cannot slip past the scan."""
+    """NFKC and no format (Cf) characters (zero-width, soft hyphen, bidi controls, invisible operators), so a
+    full-width or split spelling cannot slip past the scan."""
 
-    return unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH)
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
 
 
 def scan_secrets(text: str) -> tuple[str, ...]:
@@ -185,7 +198,11 @@ def scan_secrets(text: str) -> tuple[str, ...]:
 def _check_text(value: object, what: str) -> str:
     if type(value) is not str or not value.strip() or "\x00" in value:
         raise GovernanceRefusal("RECORD_INVALID", f"{what} must be a non-empty string")
-    if len(value.encode("utf-8")) > MAX_TEXT_BYTES:
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as error:  # a lone surrogate cannot be written to the files
+        raise GovernanceRefusal("RECORD_INVALID", f"{what} is not valid text") from error
+    if size > MAX_TEXT_BYTES:
         raise GovernanceRefusal("RECORD_INVALID", f"{what} exceeds {MAX_TEXT_BYTES} bytes")
     return value
 
@@ -193,10 +210,9 @@ def _check_text(value: object, what: str) -> str:
 def inspect_record(record: CandidateRecord) -> None:
     """Refuse the record unless it passes every gate.  Fail closed: any unexpected error refuses."""
 
-    if type(record.episode_id) is not str or not record.episode_id or len(record.episode_id) > MAX_ID_CHARS:
-        raise GovernanceRefusal("RECORD_INVALID", "episode id")
-    if record.context_id is not None and (type(record.context_id) is not str or len(record.context_id) > MAX_ID_CHARS):
-        raise GovernanceRefusal("RECORD_INVALID", "context id")
+    _identifier(record.episode_id, "episode id", "RECORD_INVALID")
+    if record.context_id is not None:
+        _identifier(record.context_id, "context id", "RECORD_INVALID")
     user_input = _check_text(record.user_input, "input")
     response = _check_text(record.response, "response")
     try:
@@ -230,7 +246,8 @@ def assign_splits(
     """Deterministic train / validation split by content group.
 
     The groups are ordered by ``sha256(seed : digest)``; the first ``max(1, round(fraction * groups))`` groups
-    (never all of them) are validation.  Equal content shares a group, so it shares a split."""
+    (never all of them) are validation (``round`` is half-to-even: 25 groups at 0.1 give 2).  Equal content
+    shares a group, so it shares a split."""
 
     if type(seed) is not int or isinstance(seed, bool) or not 0.0 < validation_fraction < 1.0:
         raise GovernanceRefusal("RECORD_INVALID", "seed must be an int and 0 < validation_fraction < 1")
