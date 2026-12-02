@@ -45,7 +45,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,6 +54,7 @@ import sys
 import time
 from typing import Any, Final, Protocol
 
+from suzka.learning.safetensors_header import write_minimal
 from suzka.learning.training_bundle import BundleRefusal, read_rows, verify_bundle
 from suzka.learning.training_result import DEFAULT_RANK, MAX_RESULT_BYTES, SCHEMA, canonical, describe_adapter
 
@@ -127,7 +127,13 @@ class FixtureBackend:
             "peft_type": "LORA", "base_model_name_or_path": manifest["base_model"]["id"], "r": parameters.get("r", DEFAULT_RANK),
             "fixture": True,
         }), encoding="utf-8")
-        (adapter_dir / "adapter_model.safetensors").write_bytes(b"FIXTURE-ADAPTER-NOT-A-REAL-WEIGHT" + hashlib.sha256(canonical(dict(manifest))).digest())
+        rank = int(parameters.get("r", DEFAULT_RANK))
+        prefix = "base_model.model.model.language_model.layers.0.self_attn.q_proj"
+        zeros = lambda count: b"\x00" * (4 * count)  # noqa: E731 - F32 zeros
+        write_minimal(adapter_dir / "adapter_model.safetensors", {  # a VALID file with LoRA-shaped tensors, no real weights
+            f"{prefix}.lora_A.weight": ("F32", [rank, 8], zeros(rank * 8)),
+            f"{prefix}.lora_B.weight": ("F32", [8, rank], zeros(8 * rank)),
+        })
         return TrainOutcome(steps, losses[0], losses[-1], losses[0] + 0.5, losses[-1] + 0.5, None, None)
 
 

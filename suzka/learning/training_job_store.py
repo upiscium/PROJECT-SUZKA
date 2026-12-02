@@ -11,6 +11,7 @@ the bundle id and counts, who asked, the state, the exit code, a closed reason a
 * **Closed state machine**, enforced by triggers as well as by code, with an append-only event log:
   ``QUEUED -> RUNNING | CANCELLED | FAILED`` (FAILED = it could not start); ``RUNNING -> COMPLETED | FAILED | CANCEL_REQUESTED``;
   ``CANCEL_REQUESTED -> CANCELLED``.  COMPLETED, FAILED and CANCELLED are terminal and never change again.
+* ``job_imports`` (schema 2, 21c-2) records which adapter a COMPLETED job produced, once, append-only.
 * Rows are never deleted, so every job stays attributable (which bundle, which request, how it ended).
 * A terminal row is frozen by a trigger, so the runner / exit / result columns are written WITH the transition that
   needs them (``transition(..., runner=..., exit_code=..., result=...)``), never afterwards.
@@ -30,9 +31,10 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import time
 from typing import Final
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 _JOB_ID: Final = re.compile(r"job-[0-9a-f]{32}")
 _BUNDLE_ID: Final = re.compile(r"bundle-[0-9a-f]{32}")
 _KEY: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}")
@@ -94,6 +96,25 @@ class TrainingJob:
     result_bytes: int | None
 
 
+_ADAPTER_ID: Final = re.compile(r"adapter-[0-9a-f]{32}")
+
+
+def _v2_statements() -> tuple[str, ...]:
+    return (
+        """CREATE TABLE job_imports (
+    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs (job_id),
+    adapter_id TEXT NOT NULL UNIQUE CHECK (length(adapter_id) = 40 AND adapter_id GLOB 'adapter-[0-9a-f]*'),
+    provenance_sha256 TEXT NOT NULL CHECK (length(provenance_sha256) = 64),
+    imported_utc TEXT NOT NULL
+) STRICT""",
+        "CREATE TRIGGER job_imports_no_update BEFORE UPDATE ON job_imports BEGIN SELECT RAISE(ABORT, 'job imports are append-only'); END",
+        "CREATE TRIGGER job_imports_no_delete BEFORE DELETE ON job_imports BEGIN SELECT RAISE(ABORT, 'job imports are append-only'); END",
+        """CREATE TRIGGER job_imports_only_completed BEFORE INSERT ON job_imports
+WHEN NOT EXISTS (SELECT 1 FROM jobs WHERE job_id = NEW.job_id AND state = 'COMPLETED')
+BEGIN SELECT RAISE(ABORT, 'only a COMPLETED job can be imported'); END""",
+    )
+
+
 def _statements() -> tuple[str, ...]:
     states = ",".join(f"'{state.value}'" for state in JobState)
     reasons = ",".join(f"'{reason}'" for reason in sorted(REASONS))
@@ -140,6 +161,7 @@ BEGIN SELECT RAISE(ABORT, 'a job''s identity never changes'); END""",
         """CREATE TRIGGER jobs_terminal_is_final BEFORE UPDATE ON jobs
 WHEN OLD.state IN ('COMPLETED', 'FAILED', 'CANCELLED')
 BEGIN SELECT RAISE(ABORT, 'a terminal job never changes'); END""",
+        *_v2_statements(),
         f"PRAGMA user_version = {SCHEMA_VERSION}",
     )
 
@@ -166,6 +188,10 @@ class JobStore:
                         raise JobRefusal("STORE_INVALID", "the file is a database that is not a job store")
                     for statement in _statements():  # every DDL statement and user_version, or none of them
                         connection.execute(statement)
+                elif version == 1:  # 21b's store: add the import table, in this same transaction
+                    for statement in _v2_statements():
+                        connection.execute(statement)
+                    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 elif version != SCHEMA_VERSION:
                     raise JobRefusal("STORE_INVALID", "unsupported job store schema")
                 connection.execute("COMMIT")
@@ -179,10 +205,27 @@ class JobStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.path, timeout=30.0, isolation_level=None)) as connection:
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA journal_mode = WAL")
+            self._enable_wal(connection)
             connection.execute("PRAGMA synchronous = FULL")
             connection.row_factory = sqlite3.Row
             yield connection
+
+    @staticmethod
+    def _enable_wal(connection: sqlite3.Connection) -> None:
+        """``PRAGMA journal_mode = WAL`` needs the database briefly to itself and, unlike a statement, does not wait
+        for the busy timeout when another connection holds a write lock (the first start of two processes at once):
+        retry for a few seconds.  Once the file is in WAL mode (it is persistent) the pragma changes nothing."""
+
+        for _attempt in range(200):
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as error:
+                busy = getattr(error, "sqlite_errorname", "") in ("SQLITE_BUSY", "SQLITE_LOCKED") or "locked" in str(error) or "busy" in str(error)
+                if not busy:
+                    raise
+                time.sleep(0.05)
+        connection.execute("PRAGMA journal_mode = WAL")  # still busy after ~10 s: let the error surface
 
     def _now(self) -> str:
         return self._clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -248,6 +291,45 @@ class JobStore:
                 () if state is None else (state.value,),
             ).fetchall()
         return [self._job(row) for row in rows]
+
+    def record_import(self, job_id: str, adapter_id: str, provenance_sha256: str) -> None:
+        """Record, once, which adapter a COMPLETED job became.  The same values again are a no-op; other values for
+        the same job (or the same adapter id for another job) are ``IMPORT_CONFLICT``."""
+
+        if type(adapter_id) is not str or not _ADAPTER_ID.fullmatch(adapter_id) or type(provenance_sha256) is not str \
+                or len(provenance_sha256) != 64:
+            raise JobRefusal("REQUEST_INVALID", "adapter id or provenance digest form")
+        job = self.get(job_id)
+        if job.state is not JobState.COMPLETED:
+            raise JobRefusal("JOB_NOT_COMPLETED", f"the job is {job.state.value}")
+        with self._connect() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute("SELECT adapter_id, provenance_sha256 FROM job_imports WHERE job_id = ?", (job_id,)).fetchone()
+                if row is not None:
+                    connection.execute("COMMIT")
+                    if (row["adapter_id"], row["provenance_sha256"]) != (adapter_id, provenance_sha256):
+                        raise JobRefusal("IMPORT_CONFLICT", "this job was imported as another adapter")
+                    return
+                if connection.execute("SELECT 1 FROM job_imports WHERE adapter_id = ?", (adapter_id,)).fetchone() is not None:
+                    raise JobRefusal("IMPORT_CONFLICT", "that adapter id belongs to another job")
+                connection.execute(
+                    "INSERT INTO job_imports (job_id, adapter_id, provenance_sha256, imported_utc) VALUES (?, ?, ?, ?)",
+                    (job_id, adapter_id, provenance_sha256, self._now()),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def get_import(self, job_id: str) -> tuple[str, str] | None:
+        """(adapter id, provenance digest) of a job's import, or None."""
+
+        self.get(job_id)
+        with self._connect() as connection:
+            row = connection.execute("SELECT adapter_id, provenance_sha256 FROM job_imports WHERE job_id = ?", (job_id,)).fetchone()
+        return None if row is None else (row["adapter_id"], row["provenance_sha256"])
 
     def events(self, job_id: str) -> list[tuple[str | None, str, str]]:
         self.get(job_id)
