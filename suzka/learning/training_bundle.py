@@ -129,7 +129,7 @@ def _check_spec(spec: BundleSpec) -> dict[str, Any]:
     if not parameters or set(parameters) - HYPERPARAMETER_KEYS:
         raise BundleRefusal("SPEC_INVALID", "hyperparameters must be a non-empty subset of the closed key set")
     for key, value in parameters.items():
-        if isinstance(value, bool) or isinstance(value, (int, float)):
+        if isinstance(value, (bool, int, float)):
             if isinstance(value, float) and not math.isfinite(value):  # NaN / Infinity
                 raise BundleRefusal("SPEC_INVALID", f"{key} is not finite")
         elif type(value) is not str or not 0 < len(value) <= 64:
