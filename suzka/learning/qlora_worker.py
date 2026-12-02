@@ -26,6 +26,11 @@ Backends:
   after their shared prefix (the reply and its end-of-turn): ``split_example``.  Experiments on the real processor
   found that ``apply_chat_template`` returns ``list[list[int]]`` and that the generation prompt is NOT a prefix of the
   full conversation; both are handled and tested.
+  Limits of the example (a design limit of the bundle, which holds only input and output): one user turn, no system
+  prompt, no earlier turns, the reply as the template trims it.  The serving side also has system-prompt and
+  multi-turn paths (``generate_chat`` / ``generate_messages``); an adapter trained here is a single-turn adapter.
+  Rows whose reply the template would change (empty after trimming, a thought-channel tag) are refused
+  (``ANSWER_ALTERED``) rather than trained on in a different form.
 * ``fixture``: trains nothing and writes a tiny stand-in adapter, marked ``"backend": "fixture"`` in the result, which
   ``validate_result`` refuses unless the caller opts in.  It exists to test the runner, the result and the import.
 
@@ -51,7 +56,7 @@ import time
 from typing import Any, Final, Protocol
 
 from suzka.learning.training_bundle import BundleRefusal, read_rows, verify_bundle
-from suzka.learning.training_result import MAX_RESULT_BYTES, SCHEMA, canonical, describe_adapter
+from suzka.learning.training_result import DEFAULT_RANK, MAX_RESULT_BYTES, SCHEMA, canonical, describe_adapter
 
 EXIT_OK: Final = 0
 EXIT_FAILED: Final = 1
@@ -119,7 +124,7 @@ class FixtureBackend:
                 time.sleep(self.step_seconds)
             losses.append(round(3.0 / (1.0 + step) + (manifest["seed"] % 7) / 100.0, 6))
         (adapter_dir / "adapter_config.json").write_text(json.dumps({
-            "peft_type": "LORA", "base_model_name_or_path": manifest["base_model"]["id"], "r": parameters.get("r", 16),
+            "peft_type": "LORA", "base_model_name_or_path": manifest["base_model"]["id"], "r": parameters.get("r", DEFAULT_RANK),
             "fixture": True,
         }), encoding="utf-8")
         (adapter_dir / "adapter_model.safetensors").write_bytes(b"FIXTURE-ADAPTER-NOT-A-REAL-WEIGHT" + hashlib.sha256(canonical(dict(manifest))).digest())
@@ -198,6 +203,18 @@ def split_example(prompt_ids: Sequence[int], full_ids: Sequence[int]) -> tuple[l
     return list(prompt_ids), answer
 
 
+def _check_answer_survived(processor: Any, output: str, answer: Sequence[int]) -> None:
+    """The template trims the reply and strips a thought channel: refuse a row whose answer would be changed into
+    something else (an empty reply would train on the end-of-turn alone; a reply with a thought-channel tag would
+    train on what is left).  Compared without whitespace, so a tokenizer's spacing does not refuse a good row."""
+
+    wanted = "".join(output.split())
+    tokenizer = getattr(processor, "tokenizer", processor)
+    got = "".join(tokenizer.decode(list(answer)).split())
+    if not wanted or not got.startswith(wanted):
+        raise WorkerRefusal("ANSWER_ALTERED")
+
+
 def _encode(processor: Any, row: Mapping[str, str], max_len: int) -> dict[str, Any]:
     """Token ids and labels for one (input, output) pair: ``prompt + answer``, the loss on the answer tokens only."""
 
@@ -216,6 +233,7 @@ def _encode(processor: Any, row: Mapping[str, str], max_len: int) -> dict[str, A
         prompt_ids = _ids(tokenizer(f"ユーザー: {row['input']}\n私: "))
         full_ids = _ids(tokenizer(format_training_text(DreamDatasetRecord(row["input"], row["output"]))))
     prompt, answer = split_example(prompt_ids, full_ids)
+    _check_answer_survived(processor, row["output"], answer)
     if len(prompt) >= max_len:
         raise WorkerRefusal("ROW_TOO_LONG")  # not even one answer token fits: never an all-masked row
     ids = (prompt + answer)[:max_len]  # a long answer loses its tail (and the end-of-turn), never its start
@@ -291,7 +309,7 @@ class QloraBackend:
         base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         base_model.enable_input_require_grads()
         model: Any = get_peft_model(base_model, LoraConfig(
-            r=int(parameters.get("r", 16)), lora_alpha=int(parameters.get("lora_alpha", 32)),
+            r=int(parameters.get("r", DEFAULT_RANK)), lora_alpha=int(parameters.get("lora_alpha", 32)),
             lora_dropout=float(parameters.get("lora_dropout", 0.05)), target_modules=_language_model_targets(base_model),
             bias="none", task_type="CAUSAL_LM",
         ))
@@ -336,7 +354,10 @@ class QloraBackend:
                 cursor += 1
                 loss.backward()
                 step_loss += float(loss)
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
+            try:
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
+            except RuntimeError as error:  # a non-finite gradient: never step on it
+                raise WorkerRefusal("NON_FINITE_LOSS") from error
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             if step == 0:

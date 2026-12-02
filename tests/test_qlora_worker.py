@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import sys
 import time
 from typing import Any
 
@@ -226,7 +225,6 @@ def test_the_real_backend_degrades_safely_where_it_cannot_run(tmp_path: Path) ->
     assert done.state is JobState.FAILED and done.reason == "EXIT_NONZERO" and done.exit_code == 2  # refused, not crashed
     assert not (tmp_path / "jobs" / job_id / "result.json").exists()
     assert "refused" in (tmp_path / "jobs" / job_id / "stderr.log").read_text()
-    assert sys.executable
 
 
 
@@ -239,6 +237,11 @@ class FakeProcessor:
     (it ends in an empty thought channel, tokens 90-93, that the conversation does not contain)."""
 
     chat_template = "yes"
+
+    class tokenizer:  # noqa: N801 - a namespace, like the real processor's attribute
+        @staticmethod
+        def decode(ids: list[int]) -> str:
+            return "".join({11: "<turn|>", 13: "\n"}.get(i, chr(i)) for i in ids)
 
     def apply_chat_template(self, messages: list[dict[str, Any]], add_generation_prompt: bool = False, tokenize: bool = True,
                             return_dict: bool = True, enable_thinking: bool | None = None, **_kw: Any) -> dict[str, Any]:
@@ -269,6 +272,8 @@ def test_a_short_answer_is_never_all_masked_and_a_prompt_that_fills_the_window_i
     assert caught.value.code == "ROW_TOO_LONG"
     cut = worker._encode(FakeProcessor(), {"input": "a", "output": "b" * 50}, 14)  # noqa: SLF001 - a long answer loses its TAIL
     assert cut["input_ids"].shape == (1, 14) and cut["input_ids"][0].tolist()[:10] == [1, 10, 97, 11, 12, 90, 91, 92, 93, 98]  # 9 prompt + 5 answer tokens
+    labels = cut["labels"][0].tolist()
+    assert labels[:9] == [-100] * 9 and labels[9:] == [98] * 5  # the loss is on the answer's START only: the end-of-turn was cut off
 
 
 def test_split_example_and_ids_refuse_what_they_cannot_serve_faithfully() -> None:
@@ -295,13 +300,17 @@ def test_a_plain_checkpoint_without_a_chat_template_uses_the_completion_format()
         def __call__(self, text: str) -> dict[str, list[int]]:
             return {"input_ids": [ord(c) for c in text]}
 
+        def decode(self, ids: list[int]) -> str:
+            return "".join(chr(i) for i in ids)
+
     class Plain:
         tokenizer = Tokenizer()
 
     example = worker._encode(Plain(), {"input": "ab", "output": "xy"}, 2048)  # noqa: SLF001
     ids, labels = example["input_ids"][0].tolist(), example["labels"][0].tolist()
     trained = [i for i, label in zip(ids, labels, strict=True) if label != -100]
-    assert "".join(chr(i) for i in trained).startswith("xy") and len(trained) >= 2  # the answer (and the end marker), not the prompt
+    assert "".join(chr(i) for i in trained) == "xy<eos>"  # exactly the answer and the end marker, never the prompt
+    assert "".join(chr(i) for i in ids[: len(ids) - len(trained)]) == "ユーザー: ab\n私: "
 
 
 def test_the_lora_targets_are_the_language_models_linear_layers_only() -> None:
@@ -348,3 +357,35 @@ def test_the_real_gemma_processor_gives_consistent_shapes_and_the_served_prompt_
     )["input_ids"][0]
     masked = int((example["labels"][0] == -100).sum())
     assert example["input_ids"][0].tolist()[:masked] == list(served) and masked < example["input_ids"].shape[1]
+    tokenizer = processor.tokenizer
+    for answer in ("はい。", "よかったですね🎉✨", "朝の光\n川のほとり"):  # multi-byte, emoji, multi-line
+        item = worker._encode(processor, {"input": "こんにちは。", "output": answer}, 2048)  # noqa: SLF001
+        ids, labels = item["input_ids"][0].tolist(), item["labels"][0].tolist()
+        assert ids[: len(served)] == list(served) and labels[: len(served)] == [-100] * len(served)
+        assert tokenizer.decode([i for i, label in zip(ids, labels, strict=True) if label != -100]) == answer + "<turn|>\n"
+    short = worker._encode(processor, {"input": "あ" * 20, "output": "い" * 400}, 60)  # noqa: SLF001
+    assert short["input_ids"].shape == (1, 60) and int((short["labels"][0] != -100).sum()) > 0  # the answer loses its tail
+    with pytest.raises(worker.WorkerRefusal) as caught:
+        worker._encode(processor, {"input": "x", "output": "   "}, 2048)  # noqa: SLF001
+    assert caught.value.code == "ANSWER_ALTERED"
+    with pytest.raises(worker.WorkerRefusal):
+        worker._encode(processor, {"input": "x", "output": "<|channel>thought\nsecret<channel|>visible"}, 2048)  # noqa: SLF001
+
+
+def test_a_reply_the_template_would_change_is_refused_not_trained_in_another_form() -> None:
+    for output in ("   ", "", "\n\n"):  # empty after the template's trim: the end-of-turn alone would be the "answer"
+        with pytest.raises(worker.WorkerRefusal) as caught:
+            worker._encode(FakeProcessor(), {"input": "a", "output": output}, 2048)  # noqa: SLF001
+        assert caught.value.code in ("ANSWER_ALTERED", "UNSUPPORTED_TEMPLATE"), output
+
+    class Stripping(FakeProcessor):
+        def apply_chat_template(self, messages: list[dict[str, Any]], add_generation_prompt: bool = False, **kw: Any) -> dict[str, Any]:
+            if add_generation_prompt:
+                return super().apply_chat_template(messages, add_generation_prompt=True, **kw)
+            kept = {"role": "assistant", "content": [{"type": "text", "text": messages[1]["content"][0]["text"].split("<channel|>")[-1]}]}
+            return super().apply_chat_template([messages[0], kept], **kw)  # a thought channel is stripped by the template
+
+    with pytest.raises(worker.WorkerRefusal) as caught:
+        worker._encode(Stripping(), {"input": "a", "output": "<|channel>thought secret<channel|>visible"}, 2048)  # noqa: SLF001
+    assert caught.value.code == "ANSWER_ALTERED"
+    worker._encode(Stripping(), {"input": "a", "output": "  spaced  reply "}, 2048)  # noqa: SLF001 - whitespace alone is fine
