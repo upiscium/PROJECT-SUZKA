@@ -138,3 +138,18 @@ def test_a_server_without_r19_and_an_unreachable_server_are_closed_refusals(caps
         assert "not mounted" in capsys.readouterr().err
     assert _cli().main(["--base", "http://127.0.0.1:9", "list"]) == 1
     assert "cannot reach" in capsys.readouterr().err
+
+
+def test_a_missing_terminal_and_a_non_http_base_are_closed_refusals(
+    server: _Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_terminal(_prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_terminal)
+    assert _cli().main(["--base", server.base, "ack", "outbox-b3"]) == 1
+    assert "cancelled; nothing was sent" in capsys.readouterr().err
+    assert server.posts == []
+    for base in ("file:///etc/passwd", "ftp://127.0.0.1/", "127.0.0.1:8000"):
+        assert _cli().main(["--base", base, "list"]) == 1
+        assert "http:// or https://" in capsys.readouterr().err

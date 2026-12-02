@@ -18,6 +18,7 @@ notification path with response correlation"); it is not a UI.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import urllib.error
@@ -34,6 +35,14 @@ class CliError(Exception):
     """A closed, printable reason; the exit code is 1."""
 
 
+def check_base(base: str) -> str:
+    """Only http / https: ``urlopen`` would also open ``file:`` and ``ftp:`` URLs."""
+
+    if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
+        raise CliError("--base must be an http:// or https:// URL")
+    return base
+
+
 def call(base: str, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"} if body is not None else {}
@@ -46,8 +55,12 @@ def call(base: str, method: str, path: str, body: dict[str, Any] | None = None) 
             return error.code, json.loads(error.read().decode() or "null")
         except ValueError:
             return error.code, None
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except urllib.error.URLError as error:
         raise CliError(f"cannot reach {base}: {type(error).__name__}") from error
+    except (OSError, http.client.HTTPException) as error:  # TimeoutError, a reset or a short read while reading the reply
+        raise CliError(f"the connection to {base} failed: {type(error).__name__}") from error
+    except ValueError as error:  # the server answered, but not with JSON (a write may already have been recorded)
+        raise CliError(f"unreadable reply from {base}: {type(error).__name__}") from error
 
 
 def context_ids(payload: Any) -> list[str]:
@@ -119,8 +132,13 @@ def acknowledge(base: str, rows: list[tuple[str, dict[str, Any]]], prefix: str, 
     context_id, message_id = resolve(rows, prefix)
     item = next(m for c, m in rows if m.get("message_id") == message_id and c == context_id)
     print(f"{status} message {message_id[:24]}... ({item.get('template')} / {item.get('reason_code')}, state {item.get('state')})")
-    if not yes and input("Type y to send (this writes one R19_INBOX_ACK event): ").strip().lower() != "y":
-        raise CliError("cancelled; nothing was sent")
+    if not yes:
+        try:
+            answer = input("Type y to send (this writes one R19_INBOX_ACK event): ").strip().lower()
+        except (EOFError, KeyboardInterrupt) as error:  # no terminal, or Ctrl-C: nothing was sent
+            raise CliError("cancelled; nothing was sent") from error
+        if answer != "y":
+            raise CliError("cancelled; nothing was sent")
     code, body = call(base, "POST", f"/api/r19/inbox/messages/{urllib.parse.quote(message_id, safe='')}/ack",
                       {"context_id": context_id, "status": status})
     if code not in (200, 201):
@@ -141,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     ack.add_argument("--yes", action="store_true", help="do not ask for a typed y")
     args = parser.parse_args(argv)
     try:
+        check_base(args.base)
         rows = gather(args.base, args.context)
         if args.command == "list":
             print("\n".join(render(rows)))
