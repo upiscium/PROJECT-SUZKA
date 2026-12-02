@@ -191,7 +191,14 @@ def test_the_r15_bridge_admits_s1_then_s2_through_the_apps_own_owner(r20_base: P
             return {"episode_id": data["episode_id"], "response": data["response"]}
 
         run_trial(manifest, capture, transport)
-        assert admitted == [{"stage": "S1", "changed": True, "revision": 1, "path": "HARNESS_BRIDGE"}]
+        original_keys = ("stage", "changed", "revision", "path")
+        assert [{key: item[key] for key in original_keys} for item in admitted] == [
+            {"stage": "S1", "changed": True, "revision": 1, "path": "HARNESS_BRIDGE"}
+        ]
+        # the two closed labels added for the R20 smoke --script r15 observation
+        assert set(admitted[0]) == {*original_keys, "selected_referent", "interpretation_statuses"}
+        assert isinstance(admitted[0]["selected_referent"], str)
+        assert isinstance(admitted[0]["interpretation_statuses"], list) and len(admitted[0]["interpretation_statuses"]) == 1
         second = bridge.review(state, "S2")
         assert second["revision"] == 2 and second["changed"] is True
         assert owner.snapshot().revision == 2

@@ -591,6 +591,8 @@ def _check_arguments(args: argparse.Namespace) -> None:
     if script == "r15" and getattr(args, "matrix", False):
         raise GuardRefusal("R15_SCRIPT_NOT_IN_MATRIX", "--script r15 is a single-condition observation, not a matrix")
     cap = len(SCRIPTS[script])
+    if script == "r15" and getattr(args, "turns", None) not in (None, cap):
+        raise GuardRefusal("R15_SCRIPT_FIXED_TURNS", f"--script r15 always runs the {cap} protocol turns; --turns is not used")
     if getattr(args, "turns", None) is None:
         args.turns = cap  # the whole chosen script
     if not 1 <= args.turns <= cap:
@@ -818,7 +820,7 @@ def _print_run(run: dict[str, Any], reading: gpu.GpuReading | None) -> None:
             print(f"  {stage}: candidate {candidate}; review "
                   + ("none" if review is None else f"revision {review['revision']}, changed {review['changed']}, "
                      f"statuses {review['interpretation_statuses']}"))
-    print(f"raw replies (PRIVATE): {run['private_file']}")
+    print(f"raw replies (PRIVATE): {r15['private_turns_file'] if r15 is not None else run['private_file']}")
 
 
 # ------------------------------------------------------------------------------------------ the matrix

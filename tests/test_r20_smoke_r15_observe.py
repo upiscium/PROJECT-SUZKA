@@ -92,3 +92,22 @@ def test_the_r15_script_is_accepted_but_is_not_a_matrix_script(r20_base: Path) -
     with pytest.raises(GuardRefusal) as caught:
         smoke._check_arguments(args_for(r20_base, "--script", "r15", "--matrix"))  # noqa: SLF001
     assert caught.value.code == "R15_SCRIPT_NOT_IN_MATRIX"
+
+
+def test_unreadable_stored_turns_keep_the_reviews_and_the_refusal(tmp_path: Path) -> None:
+    (tmp_path / r15_observe.TURNS_FILE).write_text("{not json\n", encoding="utf-8")
+    reviews = {"S1": {"stage": "S1", "changed": True, "revision": 1, "selected_referent": "B",
+                      "interpretation_statuses": ["present"]}}
+    result = r15_observe.observe(FakeSession(tmp_path, refuse=True, reviews=reviews))
+    assert result["turns"] == [] and result["turns_error"] == "UNREADABLE"
+    assert result["refusal"]["code"] == "P1_PROTOCOL_REFUSED" and result["reviews"]["S1"]["revision"] == 1
+    assert result["private_turns_file"].endswith(r15_observe.TURNS_FILE)
+
+
+def test_r15_always_runs_its_protocol_turns_and_an_empty_run_aggregates(r20_base: Path) -> None:
+    with pytest.raises(GuardRefusal) as caught:
+        smoke._check_arguments(args_for(r20_base, "--script", "r15", "--turns", "3"))  # noqa: SLF001
+    assert caught.value.code == "R15_SCRIPT_FIXED_TURNS"
+    smoke._check_arguments(args_for(r20_base, "--script", "r15", "--turns", "5"))  # noqa: SLF001
+    aggregated = smoke.aggregate([{"turns": []}])
+    assert aggregated["per_label"] == {} and aggregated["persona"]["turns"] == 0

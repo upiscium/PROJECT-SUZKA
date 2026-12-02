@@ -93,18 +93,23 @@ def observe(session: Any) -> dict[str, Any]:
         result["refusal"] = {"code": refusal.code, "detail": refusal.detail[:DETAIL_MAX]}
     reviews = getattr(session, "r15_reviews", None) or {}
     result["reviews"] = {stage: _review_labels(reviews.get(stage)) for stage in ("S1", "S2")}
-    rows = read_turns(session.capture_dir)
+    result["private_turns_file"] = str(Path(session.capture_dir) / TURNS_FILE)  # the raw replies: private, never reported
     turns: list[dict[str, Any]] = []
-    for row in rows:
-        ordinal = int(row["ordinal"])
-        step = STEPS[ordinal - 1] if 1 <= ordinal <= len(STEPS) else f"turn{ordinal}"
-        response = str(row.get("response", ""))
-        item: dict[str, Any] = {"step": step, "response_chars": len(response)}
-        if step == "E":
-            item["e_names"] = sorted(prior_referents(response))
-        if step in ("S1", "S2"):
-            item["candidate"] = candidate_labels(response)
-        turns.append(item)
+    try:
+        for row in read_turns(session.capture_dir):
+            ordinal = int(row["ordinal"])
+            step = STEPS[ordinal - 1] if 1 <= ordinal <= len(STEPS) else f"turn{ordinal}"
+            response = str(row.get("response", ""))
+            item: dict[str, Any] = {"step": step, "response_chars": len(response)}
+            if step == "E":
+                item["e_names"] = sorted(prior_referents(response))
+            if step in ("S1", "S2"):
+                item["candidate"] = candidate_labels(response)
+            turns.append(item)
+        result["turns_error"] = None
+    except (OSError, ValueError, KeyError, TypeError):  # the reviews and the refusal above are kept
+        turns = []
+        result["turns_error"] = "UNREADABLE"
     result["turns"] = turns
     named = next((turn["e_names"] for turn in turns if turn["step"] == "E"), None)
     result["e_names"] = named
