@@ -21,8 +21,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import re
-from typing import Any, Final
 import unicodedata
+from typing import Any, Final
 
 from suzka.privacy import contains_private_fields
 
