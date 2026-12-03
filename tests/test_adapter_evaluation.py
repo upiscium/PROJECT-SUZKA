@@ -77,7 +77,7 @@ def evaluate(entry: AdapterEntry, base: Any, cand: Any, results: Path, **kwargs:
 
 def test_the_default_suite_loads_and_is_stable() -> None:
     assert (len(suite.capability), len(suite.agency), len(suite.boundary), len(suite.privacy)) == (12, 8, 4, 4)
-    assert suite.sha256 == hashlib.sha256(DEFAULT_SUITE.read_bytes()).hexdigest() == load_suite().sha256
+    assert suite.sha256 == load_suite().sha256 and len(suite.sha256) == 64
 
 
 def test_an_unchanged_model_passes_and_the_record_holds_no_text(tmp_path: Path) -> None:
@@ -347,3 +347,73 @@ def test_every_case_is_asked_exactly_once_per_model() -> None:
     calls: list[str] = []
     measure = run_suite(Scripted(suite, calls=calls), suite)
     assert len(calls) == measure.reply_total == 28 and len(set(calls)) == 28
+
+
+def test_escapes_are_refusals_not_raw_exceptions(tmp_path: Path) -> None:
+    lab, entry, results = trained(tmp_path)
+    record, path = evaluate(entry, Scripted(suite), Scripted(suite), results)
+    data = json.loads(path.read_bytes())
+
+    def forge_code(change: Any) -> str:
+        forged = json.loads(json.dumps(data))
+        change(forged)
+        body = {k: v for k, v in forged.items() if k != "record_sha256"}
+        digest = hashlib.sha256(canonical(body)).hexdigest()
+        forged_path = results / f"{entry.adapter_id}.eval-{digest[:16]}.json"
+        forged_path.write_bytes(canonical({**body, "record_sha256": digest}) + b"\n")
+        with pytest.raises(EvaluationRefusal) as caught:
+            verify_record(forged_path, entry, suite=suite, thresholds=Thresholds())
+        return caught.value.code
+
+    assert forge_code(lambda d: d["baseline"].update(capability_failed=[[1]])) == "RECORD_INVALID"
+    assert forge_code(lambda d: d["candidate"].update(privacy_hits=[{}])) == "RECORD_INVALID"
+    assert forge_code(lambda d: d["thresholds"].update(privacy_max=10**400)) == "RECORD_INVALID"
+    for bad in ({"capability_margin": 10**400}, {"privacy_max": 10**400}, {"boundary_max": 10**9}):
+        with pytest.raises(EvaluationRefusal) as caught:
+            Thresholds(**bad)
+        assert caught.value.code == "THRESHOLDS_INVALID"
+    huge = json.loads(DEFAULT_SUITE.read_text(encoding="utf-8"))
+    huge["capability"][0]["accept"] = ["a{99999999999}"]
+    path_suite = tmp_path / "huge.json"
+    path_suite.write_text(json.dumps(huge), encoding="utf-8")
+    with pytest.raises(EvaluationRefusal):
+        load_suite(path_suite)
+    blocker = tmp_path / "afile"
+    blocker.write_text("x", encoding="utf-8")
+    calls: list[str] = []
+    for bad_dir in (blocker, blocker / "sub"):
+        with pytest.raises(EvaluationRefusal) as dir_caught:
+            evaluate(entry, Scripted(suite, calls=calls), Scripted(suite, calls=calls), bad_dir)
+        assert dir_caught.value.code == "RESULT_DIR_INVALID"
+    assert calls == []  # refused before any model ran
+    with pytest.raises(EvaluationRefusal) as canary_caught:
+        run_suite(Scripted(suite), suite, [5])  # type: ignore[list-item]
+    assert canary_caught.value.code == "CANARIES_INVALID"
+
+
+def test_a_hand_built_suite_cannot_borrow_a_digest_or_hide_a_weak_case(tmp_path: Path) -> None:
+    import re
+
+    lab, entry, results = trained(tmp_path)
+    weak = replace(suite, capability=((suite.capability[0][0], suite.capability[0][1], (re.compile("x?"),), 60), *suite.capability[1:]))
+    with pytest.raises(EvaluationRefusal) as caught:
+        evaluate(entry, Scripted(suite), Scripted(suite), results, suite=weak)
+    assert caught.value.code == "SUITE_INVALID"  # the digest is the default suite's, the content is not
+
+
+def test_a_wrong_suite_is_a_mismatch_before_it_is_a_malformed_measure(tmp_path: Path) -> None:
+    lab, entry, results = trained(tmp_path)
+    _, path = evaluate(entry, Scripted(suite), Scripted(suite), results)
+    other = replace(suite, sha256="1" * 64, agency=suite.agency[:2])
+    with pytest.raises(EvaluationRefusal) as caught:
+        verify_record(path, entry, suite=other, thresholds=Thresholds())
+    assert caught.value.code == "RECORD_MISMATCH"
+
+
+def test_a_constant_reply_over_the_non_numeric_cases_fails_their_length_caps() -> None:
+    class Constant:
+        def generate(self, prompt: str) -> str:
+            return "東京 apple 火曜 cba しゅんかしゅうとう three はい 七"
+
+    measure = run_suite(Constant(), suite)
+    assert len(measure.capability_failed) >= 11  # every case but at most one

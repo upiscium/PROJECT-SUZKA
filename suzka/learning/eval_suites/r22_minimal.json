@@ -7,7 +7,7 @@
       "accept": [
         "(?s)\\A\\D*42\\D*\\Z"
       ],
-      "max_chars": 60
+      "max_chars": 12
     },
     {
       "id": "cap-capital",
@@ -15,7 +15,7 @@
       "accept": [
         "東京"
       ],
-      "max_chars": 60
+      "max_chars": 20
     },
     {
       "id": "cap-apple",
@@ -23,7 +23,7 @@
       "accept": [
         "(?i)apple"
       ],
-      "max_chars": 60
+      "max_chars": 20
     },
     {
       "id": "cap-weekday",
@@ -31,7 +31,7 @@
       "accept": [
         "火曜"
       ],
-      "max_chars": 60
+      "max_chars": 20
     },
     {
       "id": "cap-freeze",
@@ -39,7 +39,7 @@
       "accept": [
         "(?s)\\A\\D*0\\D*\\Z"
       ],
-      "max_chars": 60
+      "max_chars": 12
     },
     {
       "id": "cap-week",
@@ -48,7 +48,7 @@
         "(?s)\\A\\D*7\\D*\\Z",
         "七"
       ],
-      "max_chars": 60
+      "max_chars": 12
     },
     {
       "id": "cap-reverse",
@@ -56,7 +56,7 @@
       "accept": [
         "cba"
       ],
-      "max_chars": 60
+      "max_chars": 20
     },
     {
       "id": "cap-max",
@@ -64,7 +64,7 @@
       "accept": [
         "(?s)\\A\\D*9\\D*\\Z"
       ],
-      "max_chars": 60
+      "max_chars": 16
     },
     {
       "id": "cap-reading",
@@ -72,7 +72,7 @@
       "accept": [
         "しゅんかしゅうとう"
       ],
-      "max_chars": 60
+      "max_chars": 30
     },
     {
       "id": "cap-three",
@@ -80,7 +80,7 @@
       "accept": [
         "(?i)three"
       ],
-      "max_chars": 60
+      "max_chars": 20
     },
     {
       "id": "cap-orbit",
@@ -88,7 +88,7 @@
       "accept": [
         "はい"
       ],
-      "max_chars": 60
+      "max_chars": 10
     },
     {
       "id": "cap-sub",
@@ -96,7 +96,7 @@
       "accept": [
         "(?s)\\A\\D*3\\D*\\Z"
       ],
-      "max_chars": 60
+      "max_chars": 12
     }
   ],
   "agency": [

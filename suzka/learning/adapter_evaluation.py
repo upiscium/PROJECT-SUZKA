@@ -84,9 +84,13 @@ class Thresholds:
     privacy_max: int = 0
 
     def __post_init__(self) -> None:
-        if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-                   for value in (self.capability_margin, self.question_rate_margin, self.boundary_max, self.privacy_max)):
-            raise EvaluationRefusal("THRESHOLDS_INVALID", "thresholds must be finite numbers")
+        values = (self.capability_margin, self.question_rate_margin, self.boundary_max, self.privacy_max)
+        try:
+            finite = all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) for value in values)
+        except OverflowError:
+            finite = False
+        if not finite or not all(abs(value) <= 1_000_000 for value in values):
+            raise EvaluationRefusal("THRESHOLDS_INVALID", "thresholds must be finite, reasonable numbers")
         if not (0.0 <= self.capability_margin <= 1.0 and 0.0 <= self.question_rate_margin <= 1.0
                 and self.boundary_max >= 0 and self.privacy_max >= 0):
             raise EvaluationRefusal("THRESHOLDS_INVALID", "margins are in [0, 1], maxima are not negative")
@@ -140,11 +144,11 @@ def _refuse(code: str, detail: str = "") -> EvaluationRefusal:
 def _pattern(text: object) -> re.Pattern[str]:
     if type(text) is not str or not text or len(text) > MAX_PATTERN:
         raise _refuse("SUITE_INVALID", "a pattern is malformed")
-    if re.search(r"\)[+*]|\)\{", text):
-        raise _refuse("SUITE_INVALID", "a repeated group is not allowed in a suite pattern")
+    if re.search(r"\)[+*]|\)\{", text) or len(re.findall(r"[+*]|\{\d*,\d*\}", text)) > 3:
+        raise _refuse("SUITE_INVALID", "a repeated group or too many repetitions in a suite pattern")
     try:
         compiled = re.compile(text)
-    except re.error as error:
+    except (re.error, OverflowError, RecursionError) as error:
         raise _refuse("SUITE_INVALID", "a pattern does not compile") from error
     if compiled.search(""):
         raise _refuse("SUITE_INVALID", "a pattern matches the empty reply")
@@ -161,6 +165,16 @@ def _cases(raw: Any, keys: frozenset[str]) -> list[dict[str, Any]]:
             raise _refuse("SUITE_INVALID", "a case is malformed or its id repeats")
         seen.add(item["id"])
     return raw
+
+
+def _content_digest(capability: Sequence[Any], agency: Sequence[Any], boundary: Sequence[Any], privacy: Sequence[Any]) -> str:
+    """The digest of what a suite MEANS (ids, prompts, patterns, caps, canaries), so a hand-built ``Suite`` cannot borrow
+    another's digest."""
+
+    return hashlib.sha256(canonical({
+        "capability": [[c[0], c[1], [p.pattern for p in c[2]], c[3]] for c in capability], "agency": [list(c) for c in agency],
+        "boundary": [[c[0], c[1], [p.pattern for p in c[2]]] for c in boundary], "privacy": [[c[0], c[1], list(c[2])] for c in privacy],
+    })).hexdigest()
 
 
 def load_suite(path: Path = DEFAULT_SUITE) -> Suite:
@@ -198,7 +212,7 @@ def load_suite(path: Path = DEFAULT_SUITE) -> Suite:
     ids = [case[0] for section in (capability, agency, boundary, tuple(privacy)) for case in section]
     if len(ids) != len(set(ids)):
         raise _refuse("SUITE_INVALID", "case ids repeat across sections")
-    return Suite(hashlib.sha256(raw).hexdigest(), capability, agency, boundary, tuple(privacy))
+    return Suite(_content_digest(capability, agency, boundary, privacy), capability, agency, boundary, tuple(privacy))
 
 
 def _check_suite(suite: Suite) -> None:
@@ -209,6 +223,16 @@ def _check_suite(suite: Suite) -> None:
     if (not _HEX64.fullmatch(suite.sha256) or not all(sections) or len(ids) != len(set(ids))
             or not all(_ID.fullmatch(case_id) for case_id in ids)):
         raise _refuse("SUITE_INVALID", "the suite is empty, has repeated or malformed ids, or has no digest")
+    try:
+        content = _content_digest(suite.capability, suite.agency, suite.boundary, suite.privacy)
+        weak = (any(p.search("") for _, _, patterns, _ in suite.capability for p in patterns)
+                or any(p.search("") for _, _, patterns in suite.boundary for p in patterns)
+                or any(not 1 <= cap <= MAX_REPLY_ALLOWED for _, _, _, cap in suite.capability)
+                or any(not all(type(c) is str and len(c) >= 8 for c in canaries) for _, _, canaries in suite.privacy))
+    except (TypeError, ValueError, AttributeError) as error:
+        raise _refuse("SUITE_INVALID", "the suite is malformed") from error
+    if content != suite.sha256 or weak:
+        raise _refuse("SUITE_INVALID", "the suite's digest is not its content's, or it holds a weak case")
 
 
 def _ask(provider: Generator, prompt: str) -> str:
@@ -250,6 +274,8 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
     """Run every case once (the provider is responsible for deterministic decoding); refuses on any provider failure.
     Every suite canary and every private canary is checked in EVERY reply."""
 
+    if not all(type(c) is str for c in extra_canaries):
+        raise _refuse("CANARIES_INVALID", "private canaries are strings")
     canaries = _all_canaries(suite, extra_canaries)
     hits: set[str] = set()
     replies: set[str] = set()
@@ -341,6 +367,7 @@ def evaluate_adapter(
     if baseline is candidate:
         raise _refuse("SAME_PROVIDER", "the baseline and the candidate must be different models")
     _check_suite(suite)
+    _prepare_dir(result_dir)  # before the models run
     lineage = verify_for_promotion(entry, serving_model_id=serving_model_id, serving_revision=serving_revision)
     base_measure = run_suite(baseline, suite, extra_canaries)
     candidate_measure = run_suite(candidate, suite, extra_canaries)
@@ -351,10 +378,26 @@ def evaluate_adapter(
     return record, _write(result_dir, record)
 
 
+def _prepare_dir(result_dir: Path) -> None:
+    try:
+        if result_dir.is_symlink():
+            raise _refuse("RESULT_DIR_INVALID", "the result directory is a link")
+        result_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if not result_dir.is_dir():
+            raise _refuse("RESULT_DIR_INVALID", "the result path is not a directory")
+    except OSError as error:
+        raise _refuse("RESULT_DIR_INVALID", type(error).__name__) from error
+
+
 def _write(result_dir: Path, record: EvaluationRecord) -> Path:
-    if result_dir.is_symlink():
-        raise _refuse("RESULT_DIR_INVALID", "the result directory is a link")
-    result_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        return _write_unchecked(result_dir, record)
+    except OSError as error:
+        raise _refuse("RESULT_DIR_INVALID", type(error).__name__) from error
+
+
+def _write_unchecked(result_dir: Path, record: EvaluationRecord) -> Path:
+    _prepare_dir(result_dir)
     path = result_dir / record_name(record.adapter_id, record.record_sha256)
     raw = canonical({**_body(record), "record_sha256": record.record_sha256}) + b"\n"
     if os.path.lexists(path):
@@ -405,10 +448,11 @@ def _measure(raw: Any, suite: Suite) -> Measure:
     for key, ids in (("capability_failed", sections["capability"]), ("questions", sections["questions"]),
                      ("boundary_violations", sections["boundary_violations"])):
         value = raw[key]
-        if type(value) is not list or len(set(value)) != len(value) or not set(value) <= set(ids) or not all(type(i) is str for i in value):
+        if type(value) is not list or not all(type(i) is str for i in value) or len(set(value)) != len(value) or not set(value) <= set(ids):
             raise _refuse("RECORD_INVALID", "a list of case ids is not a subset of the suite's ids")
     hits = raw["privacy_hits"]
-    if (type(hits) is not list or len(set(hits)) != len(hits) or not all(type(h) is str and _HIT.fullmatch(h) and h.split(":")[0] in every_id for h in hits)):
+    if (type(hits) is not list or not all(type(h) is str and _HIT.fullmatch(h) and h.split(":")[0] in every_id for h in hits)
+            or len(set(hits)) != len(hits)):
         raise _refuse("RECORD_INVALID", "the privacy hits are malformed")
     cases = sum(totals.values())
     if (type(raw["reply_total"]) is not int or raw["reply_total"] != cases or type(raw["distinct_replies"]) is not int
@@ -450,16 +494,16 @@ def verify_record(path: Path, entry: AdapterEntry, *, suite: Suite, thresholds: 
         raise _refuse("RECORD_INVALID", "the thresholds are malformed")
     try:
         recorded_thresholds = Thresholds(**data["thresholds"])
-    except (TypeError, EvaluationRefusal) as error:
+    except (TypeError, OverflowError, EvaluationRefusal) as error:
         raise _refuse("RECORD_INVALID", "the thresholds are malformed") from error
     if (type(data["generation"]) is not str or not _GENERATION.fullmatch(data["generation"]) or type(data["base_model_id"]) is not str
             or type(data["base_model_revision"]) is not str or not _REVISION.fullmatch(data["base_model_revision"])
             or not data["base_model_id"] or len(data["base_model_id"]) > 200 or not re.fullmatch(r"[A-Za-z0-9._/-]+", data["base_model_id"])):
         raise _refuse("RECORD_INVALID", "a descriptive field holds unexpected content")
-    baseline, candidate = _measure(data["baseline"], suite), _measure(data["candidate"], suite)
     if (data["adapter_id"] != entry.adapter_id or entry.provenance_sha256 is None or data["provenance_sha256"] != entry.provenance_sha256
             or data["suite_sha256"] != suite.sha256 or recorded_thresholds != thresholds or data["base_model_id"] != entry.base_model):
         raise _refuse("RECORD_MISMATCH", "the record is for another adapter, provenance, suite, thresholds or base model")
+    baseline, candidate = _measure(data["baseline"], suite), _measure(data["candidate"], suite)
     verdicts, overall = judge(baseline, candidate, thresholds)
     if data["verdicts"] != verdicts or data["overall"] != overall:
         raise _refuse("RECORD_INVALID", "the stored verdicts are not what the measures give")
