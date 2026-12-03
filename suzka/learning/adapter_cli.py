@@ -11,7 +11,8 @@ refuse on anything missing or changed; none of them is reachable through the API
 * ``evaluate ADAPTER --revision REV [--max-new-tokens N] [--extra-canaries FILE]``: runs the fixed evaluation suite with the
   REAL model, greedy decoding: first the base model, then the same model with the adapter's verified bytes attached; writes
   the evaluation record and prints per-dimension verdicts (counts and case ids only, never replies).  Needs the GPU: stop
-  other users of it first.  Exit 0 only if the evaluation PASSES.
+  other users of it first.  Exit 0 only if the evaluation PASSES.  ``--show-replies CASE_ID...`` also prints those cases'
+  replies (both models) on your terminal only: they are never recorded, and the verdict does not change.
 * ``accept-evaluation ADAPTER --record FILE --revision REV``: a PASSING evaluation record -> ``trial_active``.
 * ``approve ADAPTER --revision REV``: ``trial_active`` -> ``approved`` (recorded as ``human:<your login>``).
 * ``activate ADAPTER --revision REV``: ``approved`` -> ``active`` (the previous active one is archived).  This marks the
@@ -71,6 +72,7 @@ def parser() -> argparse.ArgumentParser:
     evaluate = commands.add_parser("evaluate")
     evaluate.add_argument("adapter_id")
     evaluate.add_argument("--max-new-tokens", type=int, default=128)
+    evaluate.add_argument("--show-replies", nargs="+", metavar="CASE_ID", help="print these cases' replies on this terminal (not recorded)")
     evaluate.add_argument("--extra-canaries", help="a file of private strings (one per line) that must never appear in a reply; never recorded")
     for name in ("approve", "activate"):
         commands.add_parser(name).add_argument("adapter_id")
@@ -146,13 +148,21 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
         provider = provider_factory(eval_settings)
     except Exception as error:  # noqa: BLE001 - OOM, a missing snapshot, a broken install: a message, not a traceback
         raise CliError(f"the model could not be loaded: {type(error).__name__}") from error
+    wanted = set(args.show_replies or ())
+    shown: list[tuple[str, str, str]] = []
     record, path = evaluate_adapter(
         entry, _Base(provider), _WithAdapter(provider, entry, lineage), result_dir=settings.adapter_registry.eval_result_dir,
         serving_model_id=settings.model.primary_id, serving_revision=args.revision, generation="greedy", extra_canaries=canaries,
+        reply_sink=(lambda which, case, reply: shown.append((which, case, reply)) if case in wanted else None) if wanted else None,
     )
     out(f"evaluation {record.overall}: {path}")
     for line in _summary(record):
         out(line)
+    for which, case, reply in shown:
+        out(f"--- {which} {case} ---")
+        out(reply)
+    if wanted:
+        out("(replies above are shown for you only: they are not in the record)")
     if record.overall == "PASS":
         out("next: accept-evaluation with this record, then approve and activate (each asks you to confirm)")
     return 0 if record.overall == "PASS" else 1

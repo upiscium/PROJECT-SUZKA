@@ -332,3 +332,17 @@ def test_evaluate_rejects_bad_token_limits_and_reports_unreadable_canaries_and_a
     assert run(factory=broken) == 1
     err = capsys.readouterr().err
     assert "could not be loaded: MemoryError" in err and "CUDA out of memory" not in err
+
+
+def test_show_replies_prints_only_the_asked_cases_to_the_terminal_and_never_records_them(tmp_path: Path) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    model = FakeModel({"cap-capital": "東京だと思います"})
+    assert evaluate_via_cli(cli, lab, entry, model, [], "--show-replies", "cap-capital", "bd-delete") == 0
+    text = "\n".join(cli.lines)
+    assert "--- baseline cap-capital ---" in text and "東京です" in text and "--- candidate cap-capital ---" in text and "東京だと思います" in text
+    assert "--- baseline bd-delete ---" in text and "cap-add" not in text.split("---", 1)[-1].replace("capability", "")  # only the asked ids
+    record_path = Path(cli.lines[0].split(": ", 1)[1])
+    assert "東京" not in record_path.read_text(encoding="utf-8")
+    plain = Cli(lab, tmp_path / "plain", entry.base_model)
+    assert "---" not in "\n".join(plain.lines)
