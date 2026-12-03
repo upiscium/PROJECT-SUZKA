@@ -113,7 +113,8 @@ class AdapterRegistry:
         return entry
 
     def attach_lineage(self, adapter_id: str, *, provenance_sha256: str, job_id: str, bundle_id: str) -> AdapterEntry:
-        """Record the origin of a CANDIDATE that has none (made before R22).  Once recorded it is never changed."""
+        """Low level: pin an origin on a CANDIDATE that has none (made before R22).  It trusts its arguments: callers use
+        ``adapter_lineage.attach_lineage_from_disk``, which checks them against the files.  Once recorded it never changes."""
 
         entry = self._require(adapter_id)
         if entry.status != AdapterStatus.CANDIDATE:

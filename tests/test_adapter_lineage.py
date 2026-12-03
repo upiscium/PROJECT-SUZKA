@@ -11,12 +11,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_qlora_worker import REVISION
+from test_training_import import Lab
 
-from suzka.learning.adapter_lineage import LineageRefusal, read_lineage, verify_for_promotion
+from suzka.learning.adapter_lineage import (
+    LineageRefusal,
+    attach_lineage_from_disk,
+    read_lineage,
+    verify_for_promotion,
+)
 from suzka.learning.adapter_registry import AdapterEntry, AdapterStatus
 from suzka.learning.training_import import PROVENANCE_NAME
 from suzka.learning.training_result import canonical
-from test_training_import import Lab
 
 
 def imported(tmp_path: Path) -> tuple[Lab, Any]:
@@ -65,14 +71,14 @@ def test_the_import_records_the_origin_in_the_registry_entry(tmp_path: Path) -> 
 def test_a_fixture_adapter_is_never_promotable(tmp_path: Path) -> None:
     lab, result = imported(tmp_path)
     entry = entry_of(lab, result.adapter_id)
-    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model) == "NOT_TRAINED"
+    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model, serving_revision=REVISION) == "NOT_TRAINED"
 
 
 def test_a_trained_adapter_of_the_serving_model_is_promotable(tmp_path: Path) -> None:
     lab, result = imported(tmp_path)
     as_trained(lab, result.adapter_dir)
     entry = entry_of(lab, result.adapter_id)
-    lineage = verify_for_promotion(entry, serving_model_id=entry.base_model, serving_revision=lab.manifest["base_model"]["revision"])
+    lineage = verify_for_promotion(entry, serving_model_id=entry.base_model, serving_revision=REVISION)
     assert lineage.backend == "qlora" and lineage.parent is None
 
 
@@ -80,7 +86,7 @@ def test_another_serving_model_or_revision_is_refused(tmp_path: Path) -> None:
     lab, result = imported(tmp_path)
     as_trained(lab, result.adapter_dir)
     entry = entry_of(lab, result.adapter_id)
-    assert code_of(verify_for_promotion, entry, serving_model_id="google/other-model") == "BASE_MODEL_MISMATCH"
+    assert code_of(verify_for_promotion, entry, serving_model_id="google/other-model", serving_revision=REVISION) == "BASE_MODEL_MISMATCH"
     assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model, serving_revision="b" * 40) == "BASE_MODEL_MISMATCH"
 
 
@@ -89,7 +95,7 @@ def test_an_entry_without_a_recorded_origin_is_refused(tmp_path: Path) -> None:
     as_trained(lab, result.adapter_dir)
     legacy = AdapterEntry(adapter_id=result.adapter_id, base_model=entry_of(lab, result.adapter_id).base_model, path=str(result.adapter_dir),
                           status=AdapterStatus.CANDIDATE, dataset_path="x", dataset_hash="y")
-    assert code_of(verify_for_promotion, legacy, serving_model_id=legacy.base_model) == "LINEAGE_MISSING"
+    assert code_of(verify_for_promotion, legacy, serving_model_id=legacy.base_model, serving_revision=REVISION) == "LINEAGE_MISSING"
 
 
 def test_a_provenance_that_is_not_the_recorded_one_is_refused(tmp_path: Path) -> None:
@@ -100,14 +106,14 @@ def test_a_provenance_that_is_not_the_recorded_one_is_refused(tmp_path: Path) ->
     data = json.loads(path.read_bytes())
     data["steps_done"] += 1
     path.write_bytes(canonical(data) + b"\n")
-    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model) == "PROVENANCE_CHANGED"
+    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model, serving_revision=REVISION) == "PROVENANCE_CHANGED"
 
 
 def test_a_provenance_naming_another_adapter_or_job_is_refused(tmp_path: Path) -> None:
     lab, result = imported(tmp_path)
     as_trained(lab, result.adapter_dir, job_id="job-" + "0" * 32)
     entry = entry_of(lab, result.adapter_id)
-    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model) == "LINEAGE_MISMATCH"
+    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model, serving_revision=REVISION) == "LINEAGE_MISMATCH"
 
 
 def test_changed_weights_an_extra_file_or_a_link_are_refused(tmp_path: Path) -> None:
@@ -186,3 +192,53 @@ def test_attach_lineage_fills_a_legacy_candidate_once(tmp_path: Path) -> None:
 def test_registry_entries_without_the_new_fields_still_load() -> None:
     entry = AdapterEntry.from_json({"adapter_id": "a", "base_model": "m", "path": "/p", "status": "candidate", "dataset_path": "d", "dataset_hash": "h"})
     assert entry.provenance_sha256 is None and entry.job_id is None and entry.bundle_id is None
+
+
+def test_a_fifo_named_like_a_listed_file_is_refused_and_never_waited_on(tmp_path: Path) -> None:
+    lab, result = imported(tmp_path)
+    config = result.adapter_dir / "adapter_config.json"
+    config.unlink()
+    os.mkfifo(config)
+    assert code_of(read_lineage, result.adapter_dir) == "ADAPTER_FILES_CHANGED"  # returns at once
+
+
+def test_attach_from_disk_checks_the_files_and_the_entry(tmp_path: Path) -> None:
+    lab, result = imported(tmp_path)
+    lab.registry._replace(result.adapter_id, provenance_sha256=None, job_id=None, bundle_id=None)  # noqa: SLF001 - a pre-R22 entry
+    attached = attach_lineage_from_disk(lab.registry, result.adapter_id)
+    assert attached.provenance_sha256 == result.provenance_sha256 and attached.job_id == lab.job.job_id
+    assert code_of(attach_lineage_from_disk, lab.registry, "adapter-" + "0" * 32) == "UNKNOWN_ADAPTER"
+    forged, other = imported(tmp_path / "forged")
+    forged.registry._replace(other.adapter_id, provenance_sha256=None, job_id=None, bundle_id=None, dataset_hash="0" * 64)  # noqa: SLF001
+    assert code_of(attach_lineage_from_disk, forged.registry, other.adapter_id) == "LINEAGE_MISMATCH"
+    (other.adapter_dir / "adapter_model.safetensors").write_bytes(b"junk")
+    forged.registry._replace(other.adapter_id, dataset_hash=forged.manifest["manifest_sha256"])  # noqa: SLF001
+    assert code_of(attach_lineage_from_disk, forged.registry, other.adapter_id) == "ADAPTER_FILES_CHANGED"
+
+
+def test_the_dataset_hash_bundle_and_adapter_id_must_agree(tmp_path: Path) -> None:
+    lab, result = imported(tmp_path)
+    as_trained(lab, result.adapter_dir)
+    for change in ({"dataset_hash": "0" * 64}, {"bundle_id": "bundle-" + "0" * 32}):
+        lab.registry._replace(result.adapter_id, **change)  # noqa: SLF001
+        entry = entry_of(lab, result.adapter_id)
+        assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model, serving_revision=REVISION) == "LINEAGE_MISMATCH"
+        lab.registry._replace(result.adapter_id, dataset_hash=lab.manifest["manifest_sha256"], bundle_id=lab.manifest["bundle_id"])  # noqa: SLF001
+    path = result.adapter_dir / PROVENANCE_NAME
+    data = json.loads(path.read_bytes())
+    data["adapter_id"] = "adapter-" + "1" * 32
+    raw = canonical(data) + b"\n"
+    path.write_bytes(raw)
+    lab.registry._replace(result.adapter_id, provenance_sha256=hashlib.sha256(raw).hexdigest())  # noqa: SLF001
+    entry = entry_of(lab, result.adapter_id)
+    assert code_of(verify_for_promotion, entry, serving_model_id=entry.base_model, serving_revision=REVISION) == "LINEAGE_MISMATCH"
+
+
+def test_a_rank_outside_the_sane_range_is_refused(tmp_path: Path) -> None:
+    lab, result = imported(tmp_path)
+    path = result.adapter_dir / PROVENANCE_NAME
+    data = json.loads(path.read_bytes())
+    for rank in (0, -1, 100_000):
+        data["hyperparameters"] = {**data["hyperparameters"], "r": rank}
+        path.write_bytes(canonical(data) + b"\n")
+        assert code_of(read_lineage, result.adapter_dir) == "PROVENANCE_INVALID"
