@@ -66,7 +66,8 @@ class RegistryPort(Protocol):
 
     def register_candidate(
         self, *, adapter_id: str, adapter_path: str | Path, dataset_path: str | Path, dataset_hash: str,
-        base_model: str | None = None, notes: str = "",
+        base_model: str | None = None, notes: str = "", provenance_sha256: str | None = None, job_id: str | None = None,
+        bundle_id: str | None = None,
     ) -> Any: ...
 
 
@@ -151,6 +152,7 @@ def import_job(
                     adapter_id=adapter_id, adapter_path=final, dataset_path=bundle_root / job.bundle_id / "train.jsonl",
                     dataset_hash=str(manifest["manifest_sha256"]), base_model=str(manifest["base_model"]["id"]),
                     notes=f"r21 job={job_id} bundle={manifest['bundle_id']} backend={result.backend}"[:NOTES_MAX],
+                    provenance_sha256=provenance_sha, job_id=job_id, bundle_id=str(manifest["bundle_id"]),
                 )
             except ValueError as error:  # registered by someone else between the lookup and now
                 raise ImportRefusal("REGISTRY_CONFLICT", "the adapter id was registered meanwhile") from error

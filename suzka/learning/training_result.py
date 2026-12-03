@@ -23,12 +23,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any, Final
 
 SCHEMA: Final = 1
@@ -77,10 +79,13 @@ def canonical(value: Any) -> bytes:
 
 
 def hash_file(path: Path) -> tuple[str, int]:
-    """(sha256, size) of a regular file, opened without following links."""
+    """(sha256, size) of a regular file, opened without following links.  A FIFO or device is refused (``OSError``),
+    never waited on."""
 
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
         hasher = hashlib.sha256()
         size = 0
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
