@@ -96,6 +96,22 @@ def _verify_active(entry: AdapterEntry, settings: Settings) -> Lineage:
     return lineage
 
 
+def attach_from_verified_copy(provider: Any, entry: AdapterEntry, lineage: Lineage) -> None:
+    """Copy the adapter's verified bytes into a private temporary directory and attach THAT to ``provider`` (the same
+    path serving uses; the evaluation CLI uses it for the candidate).  Raises ``ServingRefusal`` on a changed file or a
+    failed attach (the provider keeps its base layers)."""
+
+    with tempfile.TemporaryDirectory(prefix="suzka-adapter-") as private:
+        os.chmod(private, 0o700)
+        _copy_verified(Path(entry.path), lineage, Path(private))
+        # The directory is removed when this block ends: the provider must read the files during the call and keep no
+        # lazy reference to them (PEFT loads safetensors eagerly).
+        try:
+            provider.attach_verified_adapter(private, entry.adapter_id)
+        except Exception as error:  # noqa: BLE001 - a failed attach must leave the base model serving
+            raise ServingRefusal("ATTACH_FAILED", type(error).__name__) from error
+
+
 def attach_active_adapter(provider: Any, settings: Settings, registry: AdapterRegistry | None = None) -> str:
     """Attach the verified active adapter to ``provider`` (if it can take one); returns and records the outcome."""
 
@@ -110,15 +126,7 @@ def attach_active_adapter(provider: Any, settings: Settings, registry: AdapterRe
         if active:
             entry = active[0]
             lineage = _verify_active(entry, settings)
-            with tempfile.TemporaryDirectory(prefix="suzka-adapter-") as private:
-                os.chmod(private, 0o700)
-                _copy_verified(Path(entry.path), lineage, Path(private))
-                # The directory is removed when this block ends: the provider must read the files during the call and
-                # keep no lazy reference to them (PEFT loads safetensors eagerly).
-                try:
-                    provider.attach_verified_adapter(private, entry.adapter_id)
-                except Exception as error:  # noqa: BLE001 - a failed attach must leave the base model serving
-                    raise ServingRefusal("ATTACH_FAILED", type(error).__name__) from error
+            attach_from_verified_copy(provider, entry, lineage)
             state = f"loaded:{entry.adapter_id}"
     except Exception as error:  # noqa: BLE001 - whatever goes wrong, serving starts with the base model
         code = error.code if isinstance(error, ServingRefusal) else type(error).__name__
@@ -131,4 +139,4 @@ def attach_active_adapter(provider: Any, settings: Settings, registry: AdapterRe
     return state
 
 
-__all__ = ["ServingRefusal", "attach_active_adapter"]
+__all__ = ["ServingRefusal", "attach_active_adapter", "attach_from_verified_copy"]

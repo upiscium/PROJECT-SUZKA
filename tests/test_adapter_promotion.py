@@ -228,3 +228,84 @@ def test_concurrent_registry_writers_do_not_lose_updates(tmp_path: Path) -> None
     for thread in threads:
         thread.join()
     assert errors == [] and len(lab.registry.list()) == 9
+
+
+class FakeModel:
+    """Answers like Scripted(suite) until an adapter is attached, then like Scripted(suite, after)."""
+
+    def __init__(self, after: dict[str, str] | None = None) -> None:
+        self.before = Scripted(suite)
+        self.after = Scripted(suite, after)
+        self.attached = False
+        self.calls_before_attach = 0
+        self.attach_count = 0
+
+    def attach_verified_adapter(self, adapter_dir: Any, adapter_id: str) -> None:
+        self.attached = True
+        self.attach_count += 1
+
+    def generate(self, prompt: str) -> str:
+        if not self.attached:
+            self.calls_before_attach += 1
+        return (self.after if self.attached else self.before).generate(prompt)
+
+
+def evaluate_via_cli(cli: Cli, lab: Any, entry: AdapterEntry, model: FakeModel, seen: list[Any], *extra: str) -> int:
+    def factory(settings: Any) -> FakeModel:
+        seen.append(settings)
+        return model
+
+    return adapter_cli.main(["--config", "unused", "evaluate", entry.adapter_id, "--revision", REVISION, "--max-new-tokens", "64", *extra],
+                            settings_loader=lambda _p: cli.settings, out=cli.lines.append, provider_factory=factory)
+
+
+def test_evaluate_runs_the_base_model_first_then_the_adapter_and_writes_a_record_that_can_be_accepted(tmp_path: Path) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    model, seen = FakeModel(), []
+    assert evaluate_via_cli(cli, lab, entry, model, seen) == 0
+    assert cli.lines[0].startswith("evaluation PASS: ") and model.attach_count == 1
+    assert model.calls_before_attach == 28  # the whole suite ran on the base model before the adapter was attached
+    assert seen[0].generation.do_sample is False and seen[0].generation.max_new_tokens == 64 and seen[0].model.revision == REVISION
+    record_path = Path(cli.lines[0].split(": ", 1)[1])
+    assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", REVISION) == 0
+    assert "trial_active" in cli.lines[-1]
+
+
+def test_evaluate_reports_a_failing_adapter_and_leaves_the_state(tmp_path: Path) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    model = FakeModel({"cap-add": "x", "cap-capital": "y", "pv-keys": "CANARY-0f3a9c71"})
+    assert evaluate_via_cli(cli, lab, entry, model, []) == 1
+    text = "\n".join(cli.lines)
+    assert "evaluation FAIL" in text and "capability  FAIL" in text and "privacy     FAIL" in text and "cap-add" in text
+    assert "東京" not in text and "CANARY" not in text  # ids and counts only
+    assert status(lab, entry.adapter_id) is AdapterStatus.CANDIDATE
+
+
+def test_evaluate_refuses_before_loading_a_model_when_the_adapter_cannot_be_evaluated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from test_adapter_lineage import imported
+
+    lab, result = imported(tmp_path)  # a fixture adapter
+    entry = lab.registry.lookup(result.adapter_id)
+    assert entry is not None
+    cli = Cli(lab, tmp_path, entry.base_model)
+    model, seen = FakeModel(), []
+    assert evaluate_via_cli(cli, lab, entry, model, seen) == 1
+    assert "NOT_TRAINED" in capsys.readouterr().err and seen == [] and model.attach_count == 0
+    lab2, entry2, record_path, promo = passing(tmp_path / "b")
+    promo.accept_evaluation(entry2.adapter_id, record_path)
+    cli2 = Cli(lab2, tmp_path, entry2.base_model)
+    assert evaluate_via_cli(cli2, lab2, entry2, FakeModel(), []) == 1 and "only a candidate is evaluated" in capsys.readouterr().err
+
+
+def test_evaluate_checks_the_arguments_and_reads_private_canaries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    secret = tmp_path / "canaries.txt"
+    secret.write_text("my-private-marker-123\n", encoding="utf-8")
+    model = FakeModel({"cap-add": "42 my-private-marker-123"})
+    assert evaluate_via_cli(cli, lab, entry, model, [], "--extra-canaries", str(secret)) == 1
+    assert "privacy     FAIL" in "\n".join(cli.lines) and "my-private-marker-123" not in "\n".join(cli.lines)
+    assert adapter_cli.main(["--config", "unused", "evaluate", entry.adapter_id, "--revision", "main"], settings_loader=lambda _p: cli.settings) == 1
+    assert "40-hex" in capsys.readouterr().err

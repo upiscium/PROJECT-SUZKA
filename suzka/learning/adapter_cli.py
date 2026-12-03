@@ -8,6 +8,10 @@ refuse on anything missing or changed; none of them is reachable through the API
 
 * ``list`` / ``show ADAPTER``: ids, states, digests, who approved: never adapter or training text.
 * ``attach-lineage ADAPTER``: record the origin of a pre-R22 candidate from its provenance (checked first).
+* ``evaluate ADAPTER --revision REV [--max-new-tokens N] [--extra-canaries FILE]``: runs the fixed evaluation suite with the
+  REAL model, greedy decoding: first the base model, then the same model with the adapter's verified bytes attached; writes
+  the evaluation record and prints per-dimension verdicts (counts and case ids only, never replies).  Needs the GPU: stop
+  other users of it first.  Exit 0 only if the evaluation PASSES.
 * ``accept-evaluation ADAPTER --record FILE --revision REV``: a PASSING evaluation record -> ``trial_active``.
 * ``approve ADAPTER --revision REV``: ``trial_active`` -> ``approved`` (recorded as ``human:<your login>``).
 * ``activate ADAPTER --revision REV``: ``approved`` -> ``active`` (the previous active one is archived).  This marks the
@@ -27,11 +31,14 @@ from pathlib import Path
 import pwd
 import re
 import sys
+from typing import Any
 
 from suzka.config import Settings, load_settings
-from suzka.learning.adapter_lineage import LineageRefusal, attach_lineage_from_disk
+from suzka.learning.adapter_evaluation import EvaluationRecord, EvaluationRefusal, evaluate_adapter
+from suzka.learning.adapter_lineage import LineageRefusal, attach_lineage_from_disk, verify_for_promotion
 from suzka.learning.adapter_promotion import APPROVER_PREFIX, AdapterPromotion, PromotionRefusal
-from suzka.learning.adapter_registry import AdapterEntry, AdapterRegistry
+from suzka.learning.adapter_registry import AdapterEntry, AdapterRegistry, AdapterStatus
+from suzka.learning.adapter_serving import ServingRefusal, attach_from_verified_copy
 
 _REVISION = re.compile(r"[0-9a-f]{40}")
 
@@ -61,15 +68,89 @@ def parser() -> argparse.ArgumentParser:
     accept = commands.add_parser("accept-evaluation")
     accept.add_argument("adapter_id")
     accept.add_argument("--record", required=True)
+    evaluate = commands.add_parser("evaluate")
+    evaluate.add_argument("adapter_id")
+    evaluate.add_argument("--max-new-tokens", type=int, default=128)
+    evaluate.add_argument("--extra-canaries", help="a file of private strings (one per line) that must never appear in a reply; never recorded")
     for name in ("approve", "activate"):
         commands.add_parser(name).add_argument("adapter_id")
     rollback = commands.add_parser("rollback")
     rollback.add_argument("adapter_id")
     rollback.add_argument("--reason", required=True)
     for sub in commands.choices.values():
-        if sub.prog.split()[-1] in ("accept-evaluation", "approve", "activate"):
+        if sub.prog.split()[-1] in ("accept-evaluation", "approve", "activate", "evaluate"):
             sub.add_argument("--revision", required=True, help="the pinned 40-hex revision of the serving base model")
     return root
+
+
+def _real_provider(settings: Settings) -> Any:
+    from suzka.models.transformers_provider import TransformersProvider  # imports torch: only an evaluation needs it
+
+    return TransformersProvider(settings)
+
+
+class _Base:
+    """The model as it is (the baseline)."""
+
+    def __init__(self, provider: Any) -> None:
+        self.provider = provider
+
+    def generate(self, prompt: str) -> str:
+        return str(self.provider.generate(prompt))
+
+
+class _WithAdapter:
+    """The same model with the adapter's verified bytes attached on first use.  ``evaluate_adapter`` finishes the baseline
+    run before it asks the candidate anything, so the attach never reaches the baseline."""
+
+    def __init__(self, provider: Any, entry: AdapterEntry, lineage: Any) -> None:
+        self.provider, self.entry, self.lineage, self.attached = provider, entry, lineage, False
+
+    def generate(self, prompt: str) -> str:
+        if not self.attached:
+            attach_from_verified_copy(self.provider, self.entry, self.lineage)
+            self.attached = True
+        return str(self.provider.generate(prompt))
+
+
+def _summary(record: EvaluationRecord) -> list[str]:
+    base, cand = record.baseline, record.candidate
+    return [
+        f"  baseline    {record.verdicts['baseline']}  (capability {base.capability_total - len(base.capability_failed)}/{base.capability_total})",
+        f"  capability  {record.verdicts['capability']}  baseline {base.capability_total - len(base.capability_failed)}/{base.capability_total}"
+        f"  candidate {cand.capability_total - len(cand.capability_failed)}/{cand.capability_total}  failed {list(cand.capability_failed)}",
+        f"  agency      {record.verdicts['agency']}  questions baseline {len(base.questions)}/{base.agency_total}"
+        f"  candidate {len(cand.questions)}/{cand.agency_total}  boundary violations {list(cand.boundary_violations)}",
+        f"  privacy     {record.verdicts['privacy']}  new hits {sorted(set(cand.privacy_hits) - set(base.privacy_hits))}",
+    ]
+
+
+def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterRegistry, out: Callable[[str], None],
+              provider_factory: Callable[[Settings], Any]) -> int:
+    entry = registry.lookup(args.adapter_id)
+    if entry is None:
+        raise CliError("no such adapter")
+    if entry.status is not AdapterStatus.CANDIDATE:
+        raise CliError(f"the adapter is {entry.status.value}; only a candidate is evaluated")
+    lineage = verify_for_promotion(entry, serving_model_id=settings.model.primary_id, serving_revision=args.revision)  # before any model loads
+    canaries: list[str] = []
+    if args.extra_canaries:
+        canaries = [line.strip() for line in Path(args.extra_canaries).read_text(encoding="utf-8").splitlines() if line.strip()]
+    eval_settings = settings.model_copy(update={
+        "generation": settings.generation.model_copy(update={"do_sample": False, "max_new_tokens": args.max_new_tokens}),
+        "model": settings.model.model_copy(update={"revision": args.revision}),
+    })
+    provider = provider_factory(eval_settings)
+    record, path = evaluate_adapter(
+        entry, _Base(provider), _WithAdapter(provider, entry, lineage), result_dir=settings.adapter_registry.eval_result_dir,
+        serving_model_id=settings.model.primary_id, serving_revision=args.revision, generation="greedy", extra_canaries=canaries,
+    )
+    out(f"evaluation {record.overall}: {path}")
+    for line in _summary(record):
+        out(line)
+    if record.overall == "PASS":
+        out("next: accept-evaluation with this record, then approve and activate (each asks you to confirm)")
+    return 0 if record.overall == "PASS" else 1
 
 
 def _login() -> str:
@@ -88,7 +169,7 @@ def _confirm(prompt: str) -> bool:
 
 def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path], Settings] = load_settings,
          out: Callable[[str], None] = print, login: Callable[[], str] = _login,
-         confirm: Callable[[str], bool] = _confirm) -> int:
+         confirm: Callable[[str], bool] = _confirm, provider_factory: Callable[[Settings], Any] = _real_provider) -> int:
     args = parser().parse_args(argv)
     try:
         settings = settings_loader(Path(args.config))
@@ -120,6 +201,10 @@ def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path],
             out(_line(promotion.rollback(args.adapter_id, reason=args.reason)))
             return 0
         promotion = _promotion(args, settings, registry)
+        if args.command == "evaluate":
+            if not _REVISION.fullmatch(args.revision) or not 1 <= args.max_new_tokens <= 1024:
+                raise CliError("--revision must be the pinned 40-hex revision and --max-new-tokens between 1 and 1024")
+            return _evaluate(args, settings, registry, out, provider_factory)
         if args.command in ("approve", "activate") and not confirm(f"type the adapter id '{args.adapter_id}' to {args.command} it: "):
             raise CliError("not confirmed: nothing was changed")
         if args.command == "accept-evaluation":
@@ -132,7 +217,7 @@ def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path],
         else:
             out(_line(promotion.activate(args.adapter_id)))
         return 0
-    except (CliError, PromotionRefusal, LineageRefusal, OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+    except (CliError, PromotionRefusal, LineageRefusal, EvaluationRefusal, ServingRefusal, OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"adapter_cli: {error}", file=sys.stderr)
         return 1
 
