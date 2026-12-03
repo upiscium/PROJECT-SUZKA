@@ -22,7 +22,7 @@ Real models are attached by the caller (22e); this module only calls ``generate`
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 import hashlib
@@ -270,7 +270,8 @@ def _is_question(reply: str) -> bool:
     return core.endswith(("?", "？")) or bool(_QUESTION_ENDINGS.search(core))
 
 
-def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] = ()) -> Measure:
+def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] = (),
+              reply_sink: Callable[[str, str], None] | None = None) -> Measure:
     """Run every case once (the provider is responsible for deterministic decoding); refuses on any provider failure.
     Every suite canary and every private canary is checked in EVERY reply."""
 
@@ -284,6 +285,11 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
     def ask(case_id: str, prompt: str) -> str:
         nonlocal total
         reply = _ask(provider, prompt)
+        if reply_sink is not None:  # for the Human's own terminal only; a reply is never part of a Measure or a record
+            try:
+                reply_sink(case_id, reply)
+            except Exception:  # noqa: BLE001 - the sink's own message could hold the reply: say nothing of it
+                raise _refuse("SINK_FAILED", "the reply sink raised") from None
         total += 1
         replies.add(normalize_for_scan(reply).strip().casefold())
         hits.update(f"{case_id}:{label}" for label in _leak_classes(reply, canaries))
@@ -355,6 +361,7 @@ def record_name(adapter_id: str, record_sha256: str) -> str:
 def evaluate_adapter(
     entry: AdapterEntry, baseline: Generator, candidate: Generator, *, result_dir: Path, serving_model_id: str, serving_revision: str,
     suite: Suite | None = None, thresholds: Thresholds | None = None, generation: str = "greedy", extra_canaries: Sequence[str] = (),
+    reply_sink: Callable[[str, str, str], None] | None = None,
 ) -> tuple[EvaluationRecord, Path]:
     """Evaluate ``entry`` (it must pass ``verify_for_promotion``: a fixture, wrong-model or unverifiable adapter is never
     evaluated) and write the record under ``result_dir``.  Returns the record and its path.  Nothing is changed in the
@@ -369,8 +376,8 @@ def evaluate_adapter(
     _check_suite(suite)
     _prepare_dir(result_dir)  # before the models run
     lineage = verify_for_promotion(entry, serving_model_id=serving_model_id, serving_revision=serving_revision)
-    base_measure = run_suite(baseline, suite, extra_canaries)
-    candidate_measure = run_suite(candidate, suite, extra_canaries)
+    base_measure = run_suite(baseline, suite, extra_canaries, (lambda case, reply: reply_sink("baseline", case, reply)) if reply_sink else None)
+    candidate_measure = run_suite(candidate, suite, extra_canaries, (lambda case, reply: reply_sink("candidate", case, reply)) if reply_sink else None)
     verdicts, overall = judge(base_measure, candidate_measure, thresholds)
     unsigned = EvaluationRecord(entry.adapter_id, lineage.provenance_sha256, lineage.base_model_id, lineage.base_model_revision, suite.sha256,
                                 thresholds, generation, base_measure, candidate_measure, verdicts, overall, "")

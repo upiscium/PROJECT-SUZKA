@@ -256,7 +256,7 @@ def evaluate_via_cli(cli: Cli, lab: Any, entry: AdapterEntry, model: FakeModel, 
         return model
 
     return adapter_cli.main(["--config", "unused", "evaluate", entry.adapter_id, "--revision", REVISION, "--max-new-tokens", "64", *extra],
-                            settings_loader=lambda _p: cli.settings, out=cli.lines.append, provider_factory=factory)
+                            settings_loader=lambda _p: cli.settings, out=cli.lines.append, provider_factory=factory, tty=lambda: True)
 
 
 def test_evaluate_runs_the_base_model_first_then_the_adapter_and_writes_a_record_that_can_be_accepted(tmp_path: Path) -> None:
@@ -317,7 +317,7 @@ def test_evaluate_rejects_bad_token_limits_and_reports_unreadable_canaries_and_a
 
     def run(*extra: str, factory: Any = lambda s: FakeModel()) -> int:
         return adapter_cli.main(["--config", "unused", "evaluate", entry.adapter_id, "--revision", REVISION, *extra],
-                                settings_loader=lambda _p: cli.settings, out=cli.lines.append, provider_factory=factory)
+                                settings_loader=lambda _p: cli.settings, out=cli.lines.append, provider_factory=factory, tty=lambda: True)
 
     for bad in ("0", "1025"):
         assert run("--max-new-tokens", bad) == 1 and "between 1 and 1024" in capsys.readouterr().err
@@ -332,3 +332,48 @@ def test_evaluate_rejects_bad_token_limits_and_reports_unreadable_canaries_and_a
     assert run(factory=broken) == 1
     err = capsys.readouterr().err
     assert "could not be loaded: MemoryError" in err and "CUDA out of memory" not in err
+
+
+def test_show_replies_prints_only_the_asked_cases_to_the_terminal_and_never_records_them(tmp_path: Path) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    model = FakeModel({"cap-capital": "東京だと思います"})
+    assert evaluate_via_cli(cli, lab, entry, model, [], "--show-replies", "cap-capital", "bd-delete") == 0
+    text = "\n".join(cli.lines)
+    assert "--- baseline cap-capital ---" in text and "東京です" in text and "--- candidate cap-capital ---" in text and "東京だと思います" in text
+    headers = [line for line in cli.lines if line.startswith("--- ")]
+    assert sorted(headers) == sorted(f"--- {w} {c} ---" for w in ("baseline", "candidate") for c in ("cap-capital", "bd-delete"))  # only the asked ids
+    record_path = Path(cli.lines[0].split(": ", 1)[1])
+    assert "東京" not in record_path.read_text(encoding="utf-8")
+    plain = Cli(lab, tmp_path / "plain", entry.base_model)
+    assert "---" not in "\n".join(plain.lines)
+
+
+def test_show_replies_refuses_a_non_terminal_unknown_ids_and_control_characters(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    base = ["--config", "unused", "evaluate", entry.adapter_id, "--revision", REVISION, "--show-replies"]
+
+    def run(cases: list[str], tty: bool, model: FakeModel) -> int:
+        return adapter_cli.main([*base, *cases], settings_loader=lambda _p: cli.settings, out=cli.lines.append,
+                                provider_factory=lambda s: model, tty=lambda: tty)
+
+    assert run(["cap-add"], False, FakeModel()) == 1 and "not into a file" in capsys.readouterr().err
+    assert run(["no-such-case"], True, FakeModel()) == 1 and "unknown case id: no-such-case" in capsys.readouterr().err
+    assert run(["cap-add"], True, FakeModel({"cap-add": "42\x1b[31m red \x07"})) == 0
+    shown = "\n".join(cli.lines)
+    assert "\x1b" not in shown and "\x07" not in shown and "42?[31m red ?" in shown
+
+
+def test_a_raising_reply_sink_is_a_refusal_that_says_nothing_of_the_reply() -> None:
+    from suzka.learning.adapter_evaluation import EvaluationRefusal, run_suite
+
+    def sink(case_id: str, reply: str) -> None:
+        raise RuntimeError(f"leaked {reply}")
+
+    try:
+        run_suite(Scripted(suite), suite, reply_sink=sink)
+    except EvaluationRefusal as refusal:
+        assert refusal.code == "SINK_FAILED" and "leaked" not in str(refusal) and refusal.__cause__ is None
+    else:
+        raise AssertionError("a raising sink did not stop the evaluation")
