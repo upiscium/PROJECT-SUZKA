@@ -21,8 +21,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import re
-import unicodedata
 from typing import Any, Final
+import unicodedata
 
 from suzka.privacy import contains_private_fields
 
@@ -198,6 +198,12 @@ def _normalized(text: str) -> str:
     full-width or split spelling cannot slip past the scan."""
 
     return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+
+
+def normalize_for_scan(text: str) -> str:
+    """The form every scan reads: NFKC with the invisible format characters dropped (also for canary matching)."""
+
+    return _normalized(text)
 
 
 def scan_secrets(text: str) -> tuple[str, ...]:
