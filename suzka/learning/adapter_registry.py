@@ -38,6 +38,10 @@ class AdapterEntry:
     created_at: str = ""
     updated_at: str = ""
     notes: str = ""
+    # R22a (#532): where the adapter came from.  None on entries made before R22 (they cannot be promoted).
+    provenance_sha256: str | None = None
+    job_id: str | None = None
+    bundle_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         data = asdict(self)
@@ -60,6 +64,9 @@ class AdapterEntry:
             created_at=str(data.get("created_at", "")),
             updated_at=str(data.get("updated_at", "")),
             notes=str(data.get("notes", "")),
+            provenance_sha256=_optional_str(data.get("provenance_sha256")),
+            job_id=_optional_str(data.get("job_id")),
+            bundle_id=_optional_str(data.get("bundle_id")),
         )
 
 
@@ -79,6 +86,9 @@ class AdapterRegistry:
         dataset_hash: str,
         base_model: str | None = None,
         notes: str = "",
+        provenance_sha256: str | None = None,
+        job_id: str | None = None,
+        bundle_id: str | None = None,
     ) -> AdapterEntry:
         if self.lookup(adapter_id) is not None:
             raise ValueError(f"Adapter already registered: {adapter_id}")
@@ -93,11 +103,26 @@ class AdapterRegistry:
             created_at=now,
             updated_at=now,
             notes=notes,
+            provenance_sha256=provenance_sha256,
+            job_id=job_id,
+            bundle_id=bundle_id,
         )
         entries = self.list()
         entries.append(entry)
         self._write(entries)
         return entry
+
+    def attach_lineage(self, adapter_id: str, *, provenance_sha256: str, job_id: str, bundle_id: str) -> AdapterEntry:
+        """Record the origin of a CANDIDATE that has none (made before R22).  Once recorded it is never changed."""
+
+        entry = self._require(adapter_id)
+        if entry.status != AdapterStatus.CANDIDATE:
+            raise ValueError("Lineage can only be attached to a candidate adapter")
+        if entry.provenance_sha256 is not None:
+            if (entry.provenance_sha256, entry.job_id, entry.bundle_id) == (provenance_sha256, job_id, bundle_id):
+                return entry
+            raise ValueError("The adapter already has a different lineage")
+        return self._replace(adapter_id, provenance_sha256=provenance_sha256, job_id=job_id, bundle_id=bundle_id)
 
     def list(self) -> list[AdapterEntry]:
         if not self.path.exists():
