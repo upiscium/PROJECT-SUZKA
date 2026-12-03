@@ -1571,9 +1571,13 @@ def test_adapter_endpoints_leave_evaluation_approval_and_activation_to_the_human
         listed = client.get("/api/adapters")
         assert listed.status_code == 200
         assert listed.json()["adapters"][0]["status"] == "candidate"
-        rejected = client.post("/api/adapters/adapter-api/reject")  # the cautious direction stays available
+        rejected = client.post("/api/adapters/adapter-api/reject")  # a plain candidate may still be turned down
         assert rejected.status_code == 200
         assert rejected.json()["status"] == "rejected"
+        registry.register_candidate(adapter_id="adapter-evaluated", adapter_path=tmp_path / "e", dataset_path=tmp_path / "d.jsonl",
+                                    dataset_hash="h", provenance_sha256="a" * 64, job_id="job-e", bundle_id="bundle-e")
+        registry.record_evaluation_pass("adapter-evaluated", record_sha256="b" * 64, record_path=tmp_path / "eval.json")
+        assert client.post("/api/adapters/adapter-evaluated/reject").status_code == 400  # past evaluation: the Human's call
 
 
 def test_sleep_endpoint_returns_dry_run_result(tmp_path: Path) -> None:

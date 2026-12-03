@@ -121,13 +121,19 @@ def test_activating_a_second_adapter_archives_the_first(tmp_path: Path) -> None:
 
 
 def test_only_the_cli_module_imports_the_promotion_code() -> None:
-    root = Path(__file__).resolve().parents[1] / "suzka"
+    repo = Path(__file__).resolve().parents[1]
+    root = repo / "suzka"
+    scripts = sorted(p for p in (repo / "scripts").rglob("*.py")) if (repo / "scripts").exists() else []
+    assert not [p for p in scripts if "adapter_promotion" in p.read_text(encoding="utf-8") or "AdapterRegistry" in p.read_text(encoding="utf-8")]
     importers = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                        if "adapter_promotion" in p.read_text(encoding="utf-8") and p.name not in ("adapter_promotion.py",))
     assert importers == ["learning/adapter_cli.py"]
     forward = re.compile(r"\b(record_evaluation_pass|mark_approved|activate_approved)\b|\.retire\(")
     users = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if forward.search(p.read_text(encoding="utf-8")))
     assert users == ["learning/adapter_promotion.py", "learning/adapter_registry.py"]  # no route, runtime or model code moves an adapter forward
+    low_level = re.compile(r"registry\w*\._(?:replace|write)\(|\.attach_lineage\(|\battach_lineage\(")
+    internal = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if low_level.search(p.read_text(encoding="utf-8")))
+    assert internal == ["learning/adapter_lineage.py", "learning/adapter_registry.py"]  # nothing else rewrites registry entries
 
 
 class Cli:
@@ -137,10 +143,16 @@ class Cli:
         self.lab = lab
         self.lines: list[str] = []
         self.tmp = tmp_path
+        self.answer = True
+        self.asked: list[str] = []
+
+    def confirm(self, prompt: str) -> bool:
+        self.asked.append(prompt)
+        return self.answer
 
     def __call__(self, *argv: str) -> int:
         return adapter_cli.main(["--config", "unused", *argv], settings_loader=lambda _p: self.settings, out=self.lines.append,
-                                login=lambda: "tester")
+                                login=lambda: "tester", confirm=self.confirm)
 
 
 def test_the_cli_runs_the_whole_path_and_names_the_approver(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -167,3 +179,52 @@ def test_the_cli_rejects_and_attaches_lineage(tmp_path: Path) -> None:
     assert cli("attach-lineage", entry.adapter_id) == 0 and "provenance none" not in cli.lines[-1]
     assert cli("reject", entry.adapter_id) == 0 and "rejected" in cli.lines[-1]
     assert cli("reject", entry.adapter_id) == 1
+
+
+def test_the_cli_needs_a_confirmation_and_a_terminal_for_approve_and_activate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", REVISION) == 0
+    cli.answer = False
+    assert cli("approve", entry.adapter_id, "--revision", REVISION) == 1
+    assert "not confirmed" in capsys.readouterr().err and status(lab, entry.adapter_id) is AdapterStatus.TRIAL_ACTIVE
+    assert entry.adapter_id in cli.asked[-1]
+    # the real confirmation refuses without a terminal (pytest and a model's shell have none)
+    assert adapter_cli.main(["--config", "unused", "approve", entry.adapter_id, "--revision", REVISION], settings_loader=lambda _p: cli.settings) == 1
+    assert "interactive terminal" in capsys.readouterr().err and status(lab, entry.adapter_id) is AdapterStatus.TRIAL_ACTIVE
+
+
+def test_the_record_must_have_run_on_the_serving_revision(tmp_path: Path) -> None:
+    lab, entry, record_path, promo = passing(tmp_path)
+    promo.serving_revision = "c" * 40  # the provenance and the record both say REVISION
+    assert refusal(promo.accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_BASE_MODEL_MISMATCH"
+
+
+def test_a_corrupt_registry_is_a_message_not_a_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    lab.registry.path.write_text("{not json", encoding="utf-8")
+    assert cli("list") == 1 and "adapter_cli:" in capsys.readouterr().err
+
+
+def test_concurrent_registry_writers_do_not_lose_updates(tmp_path: Path) -> None:
+    import threading
+
+    lab, entry, record_path, _ = passing(tmp_path)
+    errors: list[Exception] = []
+
+    def register(index: int) -> None:
+        try:
+            from suzka.learning.adapter_registry import AdapterRegistry
+
+            AdapterRegistry(lab.registry.settings).register_candidate(adapter_id=f"adapter-extra-{index}", adapter_path=tmp_path / f"x{index}",
+                                                                      dataset_path=tmp_path / "d.jsonl", dataset_hash="h")
+        except Exception as error:  # noqa: BLE001 - collected for the assertion
+            errors.append(error)
+
+    threads = [threading.Thread(target=register, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and len(lab.registry.list()) == 9

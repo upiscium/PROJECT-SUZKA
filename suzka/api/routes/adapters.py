@@ -38,6 +38,15 @@ def _human_cli_only() -> NoReturn:
     raise ValueError(HUMAN_CLI_ONLY)
 
 
+def _reject_candidate(registry: AdapterRegistry, adapter_id: str) -> AdapterEntry:
+    """A request may only turn down a plain candidate; an adapter that passed evaluation or was approved is the Human's."""
+
+    entry = registry.lookup(adapter_id)
+    if entry is not None and entry.status is not AdapterStatus.CANDIDATE:
+        raise ValueError(HUMAN_CLI_ONLY)
+    return registry.reject(adapter_id)
+
+
 @router.get("", response_model=AdapterListResponse)
 def list_adapters(
     registry: AdapterRegistry = Depends(get_adapter_registry),
@@ -138,7 +147,7 @@ def _transition(
                 runtime,
                 AgentEventType.ADAPTER_UPDATE,
                 source,
-                (lambda: registry.reject(adapter_id)) if status is AdapterStatus.REJECTED else _human_cli_only,
+                (lambda: _reject_candidate(registry, adapter_id)) if status is AdapterStatus.REJECTED else _human_cli_only,
             )
         )
     except ValueError as exc:

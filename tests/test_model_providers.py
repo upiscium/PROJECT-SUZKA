@@ -246,7 +246,7 @@ def test_adapter_paths_must_be_approved_by_registry(tmp_path: Path) -> None:
     adapter_path.mkdir()
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(
-        json.dumps({"adapters": [{"path": str(adapter_path), "state": "approved"}]}),
+        json.dumps({"adapters": [{"path": str(adapter_path), "state": "active"}]}),
         encoding="utf-8",
     )
     settings = load_settings(CONFIG_PATH)
@@ -260,6 +260,9 @@ def test_adapter_paths_must_be_approved_by_registry(tmp_path: Path) -> None:
 
     assert is_registry_approved_adapter(settings, adapter_path)
     assert not is_registry_approved_adapter(settings, tmp_path / "unregistered")
+    for state in ("candidate", "trial_active", "approved", "rejected", "archived"):  # only an activated adapter loads
+        registry_path.write_text(json.dumps({"adapters": [{"path": str(adapter_path), "state": state}]}), encoding="utf-8")
+        assert not is_registry_approved_adapter(settings, adapter_path), state
 
 
 class FakeChannelTokenizer:

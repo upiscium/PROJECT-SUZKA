@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
-import getpass
+import json
 import os
 from pathlib import Path
+import pwd
 import re
 import sys
 
@@ -71,8 +72,23 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def _login() -> str:
+    """The account running this process (the password database, not an environment variable anyone can set)."""
+
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def _confirm(prompt: str) -> bool:
+    """The Human types the adapter id at an interactive terminal.  Without a terminal there is no confirmation."""
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise CliError("this step needs an interactive terminal: a person must confirm it")
+    return input(prompt).strip() == prompt.rsplit("'", 2)[-2]
+
+
 def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path], Settings] = load_settings,
-         out: Callable[[str], None] = print, login: Callable[[], str] = getpass.getuser) -> int:
+         out: Callable[[str], None] = print, login: Callable[[], str] = _login,
+         confirm: Callable[[str], bool] = _confirm) -> int:
     args = parser().parse_args(argv)
     try:
         settings = settings_loader(Path(args.config))
@@ -104,6 +120,8 @@ def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path],
             out(_line(promotion.rollback(args.adapter_id, reason=args.reason)))
             return 0
         promotion = _promotion(args, settings, registry)
+        if args.command in ("approve", "activate") and not confirm(f"type the adapter id '{args.adapter_id}' to {args.command} it: "):
+            raise CliError("not confirmed: nothing was changed")
         if args.command == "accept-evaluation":
             out(_line(promotion.accept_evaluation(args.adapter_id, Path(args.record))))
         elif args.command == "approve":
@@ -114,7 +132,7 @@ def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path],
         else:
             out(_line(promotion.activate(args.adapter_id)))
         return 0
-    except (CliError, PromotionRefusal, LineageRefusal) as error:
+    except (CliError, PromotionRefusal, LineageRefusal, OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"adapter_cli: {error}", file=sys.stderr)
         return 1
 

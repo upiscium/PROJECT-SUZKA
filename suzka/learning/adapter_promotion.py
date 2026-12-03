@@ -61,6 +61,8 @@ class AdapterPromotion:
             record = verify_record(record_path, entry, suite=self.suite, thresholds=self.thresholds)
         except (LineageRefusal, EvaluationRefusal) as refusal:
             raise PromotionRefusal(f"EVIDENCE_{refusal.code}", refusal.detail) from refusal
+        if record.base_model_revision != self.serving_revision:
+            raise PromotionRefusal("EVIDENCE_BASE_MODEL_MISMATCH", "the evaluation ran on another revision of the base model")
         return record.record_sha256
 
     def _pinned(self, entry: AdapterEntry) -> str:
