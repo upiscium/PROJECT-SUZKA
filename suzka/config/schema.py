@@ -126,6 +126,9 @@ class ModelSettings(StrictBaseModel):
     device: str
     dtype: str
     load_in_4bit: bool
+    # R22d (#532): the pinned 40-hex revision of ``primary_id`` that serves.  When set, the model and processor load at
+    # exactly this revision and an ACTIVE adapter (trained on that revision) may be attached; when unset no adapter is.
+    revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
 
 
 class GenerationSettings(StrictBaseModel):

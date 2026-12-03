@@ -39,6 +39,7 @@ from suzka.config.schema import require_approval_binding
 from suzka.identity import ValueConflictDefinition
 from suzka.learning import AdapterRegistry, SleepCycleManager
 from suzka.memory import DualMemorySystem, ExperienceStore
+from suzka.learning.adapter_serving import attach_active_adapter
 from suzka.models import load_model_provider
 from suzka.r15.qualified_proposal import (
     QualifiedNarrativeSourceGate,
@@ -522,12 +523,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             snapshot = startup_state.snapshot
             snapshot_hash = startup_state.snapshot_hash
 
-            app.state.model_provider = getattr(
-                app.state, "model_provider", None
-            ) or load_model_provider(app_settings)
+            injected_provider = getattr(app.state, "model_provider", None)
+            app.state.model_provider = injected_provider or load_model_provider(app_settings)
             app.state.adapter_registry = getattr(
                 app.state, "adapter_registry", None
             ) or AdapterRegistry(app_settings)
+            if injected_provider is None:  # R22d: the verified active adapter, or the base model (never a startup failure)
+                attach_active_adapter(app.state.model_provider, app_settings, app.state.adapter_registry)
             injected_working_memory = getattr(app.state, "working_memory", None)
             app.state.working_memory = (
                 injected_working_memory

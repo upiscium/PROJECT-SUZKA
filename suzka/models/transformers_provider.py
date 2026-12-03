@@ -35,7 +35,11 @@ class TransformersProvider:
     ) -> None:
         self.settings = settings
         self.model_id = settings.model.primary_id
-        self.processor = processor or AutoProcessor.from_pretrained(self.model_id)
+        self.adapter_state = "none"  # "none" | "loaded:<adapter id>" | "refused:<code>" (set by the serving loader, 22d)
+        revision = settings.model.revision
+        self.processor = processor or (
+            AutoProcessor.from_pretrained(self.model_id, revision=revision) if revision else AutoProcessor.from_pretrained(self.model_id)
+        )
         self.model = model or self._load_model(self.model_id)
         if adapter_path is not None:
             self.attach_adapter(adapter_path)
@@ -155,6 +159,13 @@ class TransformersProvider:
             raise ValueError("Adapter path is not approved by the adapter registry")
         self.model = PeftModel.from_pretrained(self.model, str(adapter_path))
 
+    def attach_verified_adapter(self, adapter_dir: str | Path, adapter_id: str) -> None:
+        """Attach an adapter whose files the serving loader (``suzka.learning.adapter_serving``) already verified and
+        copied: no registry lookup here, the caller guarantees the directory is exactly the verified bytes."""
+
+        self.model = PeftModel.from_pretrained(self.model, str(adapter_dir))
+        self.adapter_state = f"loaded:{adapter_id}"
+
     def _load_model(self, model_id: str) -> Any:
         load_kwargs: dict[str, Any] = {}
         if self.settings.model.device == "auto":
@@ -168,6 +179,8 @@ class TransformersProvider:
                 bnb_4bit_compute_dtype=torch.bfloat16,
                 bnb_4bit_use_double_quant=True,
             )
+        if self.settings.model.revision:
+            load_kwargs["revision"] = self.settings.model.revision
         return AutoModelForImageTextToText.from_pretrained(model_id, **load_kwargs)
 
     def _generation_inputs(self, prompt: str) -> dict[str, torch.Tensor]:

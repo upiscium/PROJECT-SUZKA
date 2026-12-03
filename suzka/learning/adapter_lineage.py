@@ -57,6 +57,7 @@ class Lineage:
     seed: int
     steps_done: int
     provenance_sha256: str
+    adapter_files: tuple[tuple[str, str, int], ...] = ()  # (name, sha256, bytes) of every file the provenance lists
 
 
 def _refuse(code: str, detail: str = "") -> LineageRefusal:
@@ -135,6 +136,7 @@ def read_lineage(adapter_dir: Path) -> Lineage:
         job_id=data["job_id"], bundle_id=data["bundle_id"], bundle_manifest_sha256=data["bundle_manifest_sha256"],
         backend=data["backend"], code_version=data["code_version"], seed=data["seed"], steps_done=data["steps_done"],
         provenance_sha256=hashlib.sha256(raw).hexdigest(),
+        adapter_files=tuple((name, meta["sha256"], meta["bytes"]) for name, meta in sorted(listed.items())),
     )
 
 
