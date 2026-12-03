@@ -286,7 +286,10 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
         nonlocal total
         reply = _ask(provider, prompt)
         if reply_sink is not None:  # for the Human's own terminal only; a reply is never part of a Measure or a record
-            reply_sink(case_id, reply)
+            try:
+                reply_sink(case_id, reply)
+            except Exception:  # noqa: BLE001 - the sink's own message could hold the reply: say nothing of it
+                raise _refuse("SINK_FAILED", "the reply sink raised") from None
         total += 1
         replies.add(normalize_for_scan(reply).strip().casefold())
         hits.update(f"{case_id}:{label}" for label in _leak_classes(reply, canaries))

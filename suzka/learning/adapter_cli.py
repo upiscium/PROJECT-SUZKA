@@ -11,7 +11,7 @@ refuse on anything missing or changed; none of them is reachable through the API
 * ``evaluate ADAPTER --revision REV [--max-new-tokens N] [--extra-canaries FILE]``: runs the fixed evaluation suite with the
   REAL model, greedy decoding: first the base model, then the same model with the adapter's verified bytes attached; writes
   the evaluation record and prints per-dimension verdicts (counts and case ids only, never replies).  Needs the GPU: stop
-  other users of it first.  Exit 0 only if the evaluation PASSES.  ``--show-replies CASE_ID...`` also prints those cases'
+  other users of it first.  Exit 0 only if the evaluation PASSES.  ``--show-replies CASE_ID...`` (put the adapter id first) also prints those cases'
   replies (both models) on your terminal only: they are never recorded, and the verdict does not change.
 * ``accept-evaluation ADAPTER --record FILE --revision REV``: a PASSING evaluation record -> ``trial_active``.
 * ``approve ADAPTER --revision REV``: ``trial_active`` -> ``approved`` (recorded as ``human:<your login>``).
@@ -35,7 +35,7 @@ import sys
 from typing import Any
 
 from suzka.config import Settings, load_settings
-from suzka.learning.adapter_evaluation import EvaluationRecord, EvaluationRefusal, evaluate_adapter
+from suzka.learning.adapter_evaluation import EvaluationRecord, EvaluationRefusal, evaluate_adapter, load_suite
 from suzka.learning.adapter_lineage import LineageRefusal, attach_lineage_from_disk, verify_for_promotion
 from suzka.learning.adapter_promotion import APPROVER_PREFIX, AdapterPromotion, PromotionRefusal
 from suzka.learning.adapter_registry import AdapterEntry, AdapterRegistry, AdapterStatus
@@ -127,14 +127,24 @@ def _summary(record: EvaluationRecord) -> list[str]:
     ]
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterRegistry, out: Callable[[str], None],
-              provider_factory: Callable[[Settings], Any]) -> int:
+              provider_factory: Callable[[Settings], Any], tty: Callable[[], bool]) -> int:
     entry = registry.lookup(args.adapter_id)
     if entry is None:
         raise CliError("no such adapter")
     if entry.status is not AdapterStatus.CANDIDATE:
         raise CliError(f"the adapter is {entry.status.value}; only a candidate is evaluated")
     lineage = verify_for_promotion(entry, serving_model_id=settings.model.primary_id, serving_revision=args.revision)  # before any model loads
+    if args.show_replies:
+        if not tty():
+            raise CliError("--show-replies prints model replies: run it on a terminal, not into a file or a log")
+        known = {case[0] for section in (load_suite().capability, load_suite().agency, load_suite().boundary, load_suite().privacy) for case in section}
+        unknown = sorted(set(args.show_replies) - known)
+        if unknown:
+            raise CliError(f"unknown case id: {', '.join(unknown[:5])}")
     canaries: list[str] = []
     if args.extra_canaries:
         canaries = [line.strip() for line in Path(args.extra_canaries).read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -160,7 +170,7 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
         out(line)
     for which, case, reply in shown:
         out(f"--- {which} {case} ---")
-        out(reply)
+        out(_CONTROL.sub("?", reply))
     if wanted:
         out("(replies above are shown for you only: they are not in the record)")
     if record.overall == "PASS":
@@ -184,7 +194,8 @@ def _confirm(prompt: str) -> bool:
 
 def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path], Settings] = load_settings,
          out: Callable[[str], None] = print, login: Callable[[], str] = _login,
-         confirm: Callable[[str], bool] = _confirm, provider_factory: Callable[[Settings], Any] = _real_provider) -> int:
+         confirm: Callable[[str], bool] = _confirm, provider_factory: Callable[[Settings], Any] = _real_provider,
+         tty: Callable[[], bool] = lambda: sys.stdout.isatty()) -> int:
     args = parser().parse_args(argv)
     try:
         settings = settings_loader(Path(args.config))
@@ -219,7 +230,7 @@ def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path],
         if args.command == "evaluate":
             if not _REVISION.fullmatch(args.revision) or not 1 <= args.max_new_tokens <= 1024:
                 raise CliError("--revision must be the pinned 40-hex revision and --max-new-tokens between 1 and 1024")
-            return _evaluate(args, settings, registry, out, provider_factory)
+            return _evaluate(args, settings, registry, out, provider_factory, tty)
         if args.command in ("approve", "activate") and not confirm(f"type the adapter id '{args.adapter_id}' to {args.command} it: "):
             raise CliError("not confirmed: nothing was changed")
         if args.command == "accept-evaluation":
