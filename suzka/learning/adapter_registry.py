@@ -9,6 +9,7 @@ from enum import StrEnum
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 from typing import Any
@@ -42,6 +43,13 @@ class AdapterEntry:
     provenance_sha256: str | None = None
     job_id: str | None = None
     bundle_id: str | None = None
+    # R22c (#532): the evidence a promotion rests on.  Only ``AdapterPromotion`` (after re-verifying lineage and the
+    # evaluation record) sets these; the registry refuses to move an adapter forward without them.
+    evaluation_sha256: str | None = None
+    approved_by: str | None = None
+    approved_utc: str | None = None
+    replaces: str | None = None
+    retired_reason: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         data = asdict(self)
@@ -67,6 +75,11 @@ class AdapterEntry:
             provenance_sha256=_optional_str(data.get("provenance_sha256")),
             job_id=_optional_str(data.get("job_id")),
             bundle_id=_optional_str(data.get("bundle_id")),
+            evaluation_sha256=_optional_str(data.get("evaluation_sha256")),
+            approved_by=_optional_str(data.get("approved_by")),
+            approved_utc=_optional_str(data.get("approved_utc")),
+            replaces=_optional_str(data.get("replaces")),
+            retired_reason=_optional_str(data.get("retired_reason")),
         )
 
 
@@ -140,54 +153,47 @@ class AdapterRegistry:
             (entry for entry in self.list() if entry.adapter_id == adapter_id), None
         )
 
-    def apply_evaluation(
-        self,
-        adapter_id: str,
-        *,
-        score: float,
-        result_path: str | Path,
-    ) -> AdapterEntry:
-        entry = self._require(adapter_id)
-        if entry.status != AdapterStatus.CANDIDATE:
-            raise ValueError("Only candidate adapters can receive evaluation gating")
-        if score >= self.settings.adapter_registry.trial_threshold:
-            next_status = AdapterStatus.TRIAL_ACTIVE
-        elif score < self.settings.adapter_registry.reject_threshold:
-            next_status = AdapterStatus.REJECTED
-        else:
-            next_status = AdapterStatus.CANDIDATE
-        return self._replace(
-            adapter_id,
-            status=next_status,
-            eval_score=score,
-            eval_result_path=str(result_path),
-        )
+    def record_evaluation_pass(self, adapter_id: str, *, record_sha256: str, record_path: str | Path) -> AdapterEntry:
+        """CANDIDATE -> TRIAL_ACTIVE ("passed evaluation, awaiting approval"), pinning the evaluation record's digest.
+        Needs a recorded origin.  Called by ``AdapterPromotion`` after it verified the record: never by a request."""
 
-    def approve(self, adapter_id: str, *, notes: str = "") -> AdapterEntry:
         entry = self._require(adapter_id)
+        if entry.provenance_sha256 is None:
+            raise ValueError("The adapter has no recorded origin")
+        if not _SHA256.fullmatch(record_sha256):
+            raise ValueError("The evaluation digest is malformed")
+        self._ensure_transition(entry.status, AdapterStatus.TRIAL_ACTIVE)
+        return self._replace(adapter_id, status=AdapterStatus.TRIAL_ACTIVE, evaluation_sha256=record_sha256, eval_result_path=str(record_path))
+
+    def mark_approved(self, adapter_id: str, *, approved_by: str) -> AdapterEntry:
+        """TRIAL_ACTIVE -> APPROVED, recording who approved and when.  Needs the pinned evaluation record."""
+
+        entry = self._require(adapter_id)
+        if entry.evaluation_sha256 is None:
+            raise ValueError("The adapter has no passing evaluation record")
+        if not _APPROVER.fullmatch(approved_by):
+            raise ValueError("The approver must be a named human (human:<login>)")
         self._ensure_transition(entry.status, AdapterStatus.APPROVED)
-        return self._replace(
-            adapter_id, status=AdapterStatus.APPROVED, notes=notes or entry.notes
-        )
+        return self._replace(adapter_id, status=AdapterStatus.APPROVED, approved_by=approved_by, approved_utc=_now_iso())
 
-    def activate(self, adapter_id: str) -> AdapterEntry:
+    def activate_approved(self, adapter_id: str) -> AdapterEntry:
+        """APPROVED -> ACTIVE.  The adapter that was ACTIVE is archived (``retired_reason`` says why); the new entry
+        records which one it replaced."""
+
         entry = self._require(adapter_id)
+        if entry.approved_by is None or entry.evaluation_sha256 is None:
+            raise ValueError("The adapter has not been approved on a passing evaluation")
         self._ensure_transition(entry.status, AdapterStatus.ACTIVE)
+        now = _now_iso()
+        previous = [e.adapter_id for e in self.list() if e.status == AdapterStatus.ACTIVE]
         entries = []
         activated: AdapterEntry | None = None
-        now = _now_iso()
         for existing in self.list():
             if existing.adapter_id == adapter_id:
-                activated = _copy_entry(
-                    existing, status=AdapterStatus.ACTIVE, updated_at=now
-                )
+                activated = _copy_entry(existing, status=AdapterStatus.ACTIVE, updated_at=now, replaces=previous[0] if previous else None)
                 entries.append(activated)
             elif existing.status == AdapterStatus.ACTIVE:
-                entries.append(
-                    _copy_entry(
-                        existing, status=AdapterStatus.ARCHIVED, updated_at=now
-                    )
-                )
+                entries.append(_copy_entry(existing, status=AdapterStatus.ARCHIVED, updated_at=now, retired_reason=f"replaced by {adapter_id}"))
             else:
                 entries.append(existing)
         self._write(entries)
@@ -195,10 +201,21 @@ class AdapterRegistry:
             raise ValueError(f"Unknown adapter: {adapter_id}")
         return activated
 
-    def transition(self, adapter_id: str, status: AdapterStatus) -> AdapterEntry:
+    def retire(self, adapter_id: str, *, reason: str) -> AdapterEntry:
+        """ACTIVE -> ARCHIVED with a reason: the rollback.  With no ACTIVE adapter serving runs the base model."""
+
+        if not _REASON.fullmatch(reason):
+            raise ValueError("The reason must be one plain line of at most 200 characters")
         entry = self._require(adapter_id)
-        self._ensure_transition(entry.status, status)
-        return self._replace(adapter_id, status=status)
+        self._ensure_transition(entry.status, AdapterStatus.ARCHIVED)
+        return self._replace(adapter_id, status=AdapterStatus.ARCHIVED, retired_reason=reason)
+
+    def reject(self, adapter_id: str) -> AdapterEntry:
+        """Any not-yet-active adapter -> REJECTED.  Always allowed to the cautious side."""
+
+        entry = self._require(adapter_id)
+        self._ensure_transition(entry.status, AdapterStatus.REJECTED)
+        return self._replace(adapter_id, status=AdapterStatus.REJECTED)
 
     def _require(self, adapter_id: str) -> AdapterEntry:
         entry = self.lookup(adapter_id)
@@ -255,8 +272,8 @@ class AdapterRegistry:
                 AdapterStatus.TRIAL_ACTIVE,
                 AdapterStatus.REJECTED,
             },
-            AdapterStatus.TRIAL_ACTIVE: {AdapterStatus.APPROVED},
-            AdapterStatus.APPROVED: {AdapterStatus.ACTIVE},
+            AdapterStatus.TRIAL_ACTIVE: {AdapterStatus.APPROVED, AdapterStatus.REJECTED},
+            AdapterStatus.APPROVED: {AdapterStatus.ACTIVE, AdapterStatus.REJECTED},
             AdapterStatus.ACTIVE: {AdapterStatus.ARCHIVED},
             AdapterStatus.REJECTED: set(),
             AdapterStatus.ARCHIVED: set(),
@@ -265,6 +282,11 @@ class AdapterRegistry:
             raise ValueError(
                 f"Invalid adapter status transition: {current} -> {target}"
             )
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_APPROVER = re.compile(r"human:[A-Za-z0-9._-]{1,64}")
+_REASON = re.compile(r"[^\x00-\x1f\x7f\u2028\u2029\x85]{1,200}")
 
 
 def _copy_entry(entry: AdapterEntry, **updates: Any) -> AdapterEntry:

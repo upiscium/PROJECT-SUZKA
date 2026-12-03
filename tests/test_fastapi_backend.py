@@ -1548,7 +1548,7 @@ def test_cors_middleware_uses_configured_origins(tmp_path: Path) -> None:
     assert cors.kwargs["allow_origins"] == settings.api.cors_origins
 
 
-def test_adapter_endpoints_enforce_lifecycle_transitions(tmp_path: Path) -> None:
+def test_adapter_endpoints_leave_evaluation_approval_and_activation_to_the_human_cli(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     with _client(tmp_path, settings=settings) as client:
         registry = client.app.state.adapter_registry
@@ -1558,29 +1558,22 @@ def test_adapter_endpoints_enforce_lifecycle_transitions(tmp_path: Path) -> None
             dataset_path=tmp_path / "dataset.jsonl",
             dataset_hash="hash",
         )
-        invalid = client.post(
-            "/api/adapters/adapter-api/activate"
-        )
-        assert invalid.status_code == 400
-        evaluated = client.post(
-            "/api/adapters/adapter-api/evaluate",
-            json={"deterministic_score": 0.9},
-        )
-        assert evaluated.status_code == 200
-        assert evaluated.json()["status"] == "trial_active"
-        approved = client.post(
-            "/api/adapters/adapter-api/approve"
-        )
-        assert approved.status_code == 200
-        assert approved.json()["status"] == "approved"
-        active = client.post(
-            "/api/adapters/adapter-api/activate"
-        )
-        assert active.status_code == 200
-        assert active.json()["status"] == "active"
+        # R22c (D9): no request can supply a score or move an adapter forward, whatever its state
+        for path, body in (
+            ("activate", None),
+            ("evaluate", {"deterministic_score": 0.9}),
+            ("trial", None),
+            ("approve", None),
+        ):
+            response = client.post(f"/api/adapters/adapter-api/{path}", json=body) if body else client.post(f"/api/adapters/adapter-api/{path}")
+            assert response.status_code == 400
+            assert "Human" in response.json()["detail"]
         listed = client.get("/api/adapters")
         assert listed.status_code == 200
-        assert listed.json()["adapters"][0]["status"] == "active"
+        assert listed.json()["adapters"][0]["status"] == "candidate"
+        rejected = client.post("/api/adapters/adapter-api/reject")  # the cautious direction stays available
+        assert rejected.status_code == 200
+        assert rejected.json()["status"] == "rejected"
 
 
 def test_sleep_endpoint_returns_dry_run_result(tmp_path: Path) -> None:
@@ -2186,19 +2179,19 @@ def test_mutating_routes_submit_events_without_private_metadata(tmp_path: Path) 
                 "/api/adapters/recorded/evaluate",
                 json={"deterministic_score": 0.9},
             ).status_code
-            == 200
+            == 400
         )
         assert (
             client.post(
                 "/api/adapters/recorded/approve"
             ).status_code
-            == 200
+            == 400
         )
         assert (
             client.post(
                 "/api/adapters/recorded/activate"
             ).status_code
-            == 200
+            == 400
         )
         # Invalid transitions still admit an ADAPTER_UPDATE event before the domain 400.
         assert (

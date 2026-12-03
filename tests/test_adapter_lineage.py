@@ -184,7 +184,7 @@ def test_attach_lineage_fills_a_legacy_candidate_once(tmp_path: Path) -> None:
     assert again == attached
     with pytest.raises(ValueError, match="different lineage"):
         lab.registry.attach_lineage(result.adapter_id, provenance_sha256="0" * 64, job_id=lab.job.job_id, bundle_id=result.bundle_id)
-    lab.registry.transition(result.adapter_id, AdapterStatus.REJECTED)
+    lab.registry.reject(result.adapter_id)
     with pytest.raises(ValueError, match="candidate"):
         lab.registry.attach_lineage(result.adapter_id, provenance_sha256=result.provenance_sha256, job_id=lab.job.job_id, bundle_id=result.bundle_id)
 
