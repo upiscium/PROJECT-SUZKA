@@ -24,6 +24,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 from typing import Any, Final
@@ -35,6 +36,7 @@ from suzka.learning.adapter_registry import AdapterEntry, AdapterRegistry, Adapt
 
 LOGGER = logging.getLogger(__name__)
 COPY_CHUNK: Final = 1024 * 1024
+_APPROVER: Final = re.compile(r"human:[A-Za-z0-9._-]{1,64}")
 
 
 class ServingRefusal(ValueError):
@@ -62,6 +64,8 @@ def _copy_verified(source: Path, lineage: Lineage, target: Path) -> None:
                     for chunk in iter(lambda: reader.read(COPY_CHUNK), b""):
                         hasher.update(chunk)
                         copied += len(chunk)
+                        if copied > size:  # a file that grows while it is read is refused at once, not read to the end
+                            raise ServingRefusal("ADAPTER_FILES_CHANGED", f"{name} grew while it was copied")
                         writer.write(chunk)
                     writer.flush()
                     os.fsync(out)
@@ -77,8 +81,11 @@ def _verify_active(entry: AdapterEntry, settings: Settings) -> Lineage:
     revision = settings.model.revision
     if revision is None:
         raise ServingRefusal("REVISION_NOT_CONFIGURED", "model.revision is not set")
-    if entry.approved_by is None or entry.evaluation_sha256 is None or entry.eval_result_path is None:
-        raise ServingRefusal("EVIDENCE_MISSING", "the active entry records no approval or evaluation")
+    if (entry.approved_by is None or not _APPROVER.fullmatch(entry.approved_by) or entry.evaluation_sha256 is None
+            or entry.eval_result_path is None):
+        raise ServingRefusal("EVIDENCE_MISSING", "the active entry records no named-human approval or evaluation")
+    # The suite and thresholds are the defaults, as ``AdapterPromotion`` uses them: an evaluation run with others is
+    # refused here (EVIDENCE_RECORD_MISMATCH), which fails closed.  Keep the two in step.
     try:
         lineage = verify_for_promotion(entry, serving_model_id=settings.model.primary_id, serving_revision=revision)
         record = verify_record(Path(entry.eval_result_path), entry, suite=load_suite(), thresholds=Thresholds())
@@ -106,16 +113,21 @@ def attach_active_adapter(provider: Any, settings: Settings, registry: AdapterRe
             with tempfile.TemporaryDirectory(prefix="suzka-adapter-") as private:
                 os.chmod(private, 0o700)
                 _copy_verified(Path(entry.path), lineage, Path(private))
+                # The directory is removed when this block ends: the provider must read the files during the call and
+                # keep no lazy reference to them (PEFT loads safetensors eagerly).
                 try:
                     provider.attach_verified_adapter(private, entry.adapter_id)
                 except Exception as error:  # noqa: BLE001 - a failed attach must leave the base model serving
                     raise ServingRefusal("ATTACH_FAILED", type(error).__name__) from error
             state = f"loaded:{entry.adapter_id}"
-    except (ServingRefusal, OSError, ValueError, KeyError) as error:
+    except Exception as error:  # noqa: BLE001 - whatever goes wrong, serving starts with the base model
         code = error.code if isinstance(error, ServingRefusal) else type(error).__name__
         state = f"refused:{code}"
         LOGGER.warning("active adapter not attached: %s", code)
-    provider.adapter_state = state
+    try:
+        provider.adapter_state = state
+    except Exception:  # noqa: BLE001 - a provider that cannot record the state still serves
+        LOGGER.warning("the adapter state could not be recorded")
     return state
 
 

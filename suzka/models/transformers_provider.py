@@ -163,7 +163,13 @@ class TransformersProvider:
         """Attach an adapter whose files the serving loader (``suzka.learning.adapter_serving``) already verified and
         copied: no registry lookup here, the caller guarantees the directory is exactly the verified bytes."""
 
-        self.model = PeftModel.from_pretrained(self.model, str(adapter_dir))
+        base = self.model
+        try:
+            self.model = PeftModel.from_pretrained(base, str(adapter_dir))
+        except Exception:
+            self.model = base
+            _strip_lora_layers(base)  # PEFT injects its layers into the base model in place before it loads the weights
+            raise
         self.adapter_state = f"loaded:{adapter_id}"
 
     def _load_model(self, model_id: str) -> Any:
@@ -256,6 +262,17 @@ class TransformersProvider:
         if device is None:
             return inputs
         return {key: value.to(device) for key, value in inputs.items()}
+
+
+def _strip_lora_layers(model: Any) -> None:
+    """Put the original layers back where a failed adapter load left LoRA wrappers (best effort)."""
+
+    from peft.tuners.lora import LoraLayer
+
+    for module in list(model.modules()):
+        for name, child in list(module.named_children()):
+            if isinstance(child, LoraLayer) and hasattr(child, "get_base_layer"):
+                setattr(module, name, child.get_base_layer())
 
 
 def is_registry_approved_adapter(settings: Settings, adapter_path: str | Path) -> bool:

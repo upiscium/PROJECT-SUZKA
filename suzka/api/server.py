@@ -38,8 +38,8 @@ from suzka.config import Settings, get_settings
 from suzka.config.schema import require_approval_binding
 from suzka.identity import ValueConflictDefinition
 from suzka.learning import AdapterRegistry, SleepCycleManager
-from suzka.memory import DualMemorySystem, ExperienceStore
 from suzka.learning.adapter_serving import attach_active_adapter
+from suzka.memory import DualMemorySystem, ExperienceStore
 from suzka.models import load_model_provider
 from suzka.r15.qualified_proposal import (
     QualifiedNarrativeSourceGate,
@@ -529,7 +529,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state, "adapter_registry", None
             ) or AdapterRegistry(app_settings)
             if injected_provider is None:  # R22d: the verified active adapter, or the base model (never a startup failure)
-                attach_active_adapter(app.state.model_provider, app_settings, app.state.adapter_registry)
+                try:
+                    attach_active_adapter(app.state.model_provider, app_settings, app.state.adapter_registry)
+                except Exception:  # noqa: BLE001 - attach_active_adapter already contains its own failures; this is the last guard
+                    logging.getLogger(__name__).warning("the adapter step failed; serving the base model")
             injected_working_memory = getattr(app.state, "working_memory", None)
             app.state.working_memory = (
                 injected_working_memory

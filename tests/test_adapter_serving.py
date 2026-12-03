@@ -134,3 +134,83 @@ def test_the_source_changing_after_verification_cannot_reach_the_model(tmp_path:
 
     provider = Tampering()
     assert attach_active_adapter(provider, settings_for(lab, entry), lab.registry).startswith("loaded:")
+
+
+def test_an_unexpected_error_in_verification_is_a_refusal_never_a_startup_failure(tmp_path: Path) -> None:
+    from suzka.learning import adapter_serving
+
+    lab, entry, _ = active(tmp_path)
+    provider = FakeProvider()
+    original = adapter_serving.verify_for_promotion
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise TypeError("a garbled header")
+
+    adapter_serving.verify_for_promotion = broken
+    try:
+        assert attach_active_adapter(provider, settings_for(lab, entry), lab.registry) == "refused:TypeError"
+    finally:
+        adapter_serving.verify_for_promotion = original
+    assert provider.attached == []
+
+
+def test_a_file_that_changes_or_grows_during_the_copy_is_refused(tmp_path: Path) -> None:
+    from suzka.learning.adapter_lineage import read_lineage
+    from suzka.learning.adapter_serving import ServingRefusal, _copy_verified
+
+    lab, entry, _ = active(tmp_path)
+    lineage = read_lineage(Path(entry.path))
+    weights = Path(entry.path) / "adapter_model.safetensors"
+    original = weights.read_bytes()
+    for changed in (original[:-1] + bytes([original[-1] ^ 1]), original + b"more"):
+        weights.write_bytes(changed)
+        target = tmp_path / f"copy-{len(changed)}"
+        target.mkdir()
+        try:
+            _copy_verified(Path(entry.path), lineage, target)
+        except ServingRefusal as refusal:
+            assert refusal.code == "ADAPTER_FILES_CHANGED"
+        else:
+            raise AssertionError("a changed file was copied")
+    weights.write_bytes(original)
+
+
+def test_a_record_that_is_not_the_pinned_one_or_an_approver_that_is_not_a_named_human_is_refused(tmp_path: Path) -> None:
+    lab, entry, _ = active(tmp_path / "a")
+    lab.registry._replace(entry.adapter_id, evaluation_sha256="0" * 64)  # noqa: SLF001 - the pin and the record disagree
+    provider = FakeProvider()
+    assert attach_active_adapter(provider, settings_for(lab, entry), lab.registry) == "refused:EVIDENCE_CHANGED"
+    lab, entry, _ = active(tmp_path / "b")
+    lab.registry._replace(entry.adapter_id, approved_by="the-model")  # noqa: SLF001
+    assert attach_active_adapter(provider, settings_for(lab, entry), lab.registry) == "refused:EVIDENCE_MISSING"
+    assert provider.attached == []
+
+
+def test_a_failed_adapter_load_leaves_the_base_layers_in_place(tmp_path: Path) -> None:
+    import torch
+    from peft import LoraConfig
+
+    from suzka.models.transformers_provider import TransformersProvider
+
+    class Tiny(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = torch.nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.q_proj(x)
+
+    lab, entry, _ = active(tmp_path)
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    LoraConfig(r=2, target_modules=["q_proj"]).save_pretrained(str(broken))
+    (broken / "adapter_model.safetensors").write_bytes(b"not a safetensors file")
+    tiny = Tiny()
+    provider = TransformersProvider(settings_for(lab, entry), model=tiny, processor=object())
+    try:
+        provider.attach_verified_adapter(broken, "adapter-x")
+    except Exception:  # noqa: BLE001 - the load fails; what matters is what is left
+        pass
+    else:
+        raise AssertionError("a broken adapter loaded")
+    assert type(tiny.q_proj) is torch.nn.Linear and provider.model is tiny and provider.adapter_state == "none"
