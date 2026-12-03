@@ -15,6 +15,10 @@ class AdapterResponse(BaseModel):
     created_at: str
     updated_at: str
     notes: str
+    provenance_sha256: str | None = None
+    evaluation_sha256: str | None = None
+    approved_by: str | None = None
+    retired_reason: str | None = None
 
 
 class AdapterListResponse(BaseModel):

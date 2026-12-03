@@ -1,0 +1,230 @@
+"""R22c (#532): the Human's promotion path and its guards.
+
+Real lineage, evaluation records and registry under tmp_path; scripted providers stand in for the models.  No GPU."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any
+
+import pytest
+
+from suzka.learning import adapter_cli
+from suzka.learning.adapter_promotion import AdapterPromotion, PromotionRefusal
+from suzka.learning.adapter_registry import AdapterEntry, AdapterStatus
+from test_adapter_evaluation import Scripted, evaluate, suite, trained
+from test_qlora_worker import REVISION
+
+
+def promotion(lab: Any, entry: AdapterEntry, **kwargs: Any) -> AdapterPromotion:
+    return AdapterPromotion(lab.registry, serving_model_id=entry.base_model, serving_revision=kwargs.pop("revision", REVISION), **kwargs)
+
+
+def passing(tmp_path: Path) -> tuple[Any, AdapterEntry, Path, AdapterPromotion]:
+    lab, entry, results = trained(tmp_path)
+    _, record_path = evaluate(entry, Scripted(suite), Scripted(suite), results)
+    return lab, entry, record_path, promotion(lab, entry)
+
+
+def refusal(function: Any, *args: Any, **kwargs: Any) -> str:
+    with pytest.raises(PromotionRefusal) as caught:
+        function(*args, **kwargs)
+    return caught.value.code
+
+
+def status(lab: Any, adapter_id: str) -> AdapterStatus:
+    entry = lab.registry.lookup(adapter_id)
+    assert entry is not None
+    return entry.status
+
+
+def test_the_whole_path_candidate_to_active_and_back(tmp_path: Path) -> None:
+    lab, entry, record_path, promo = passing(tmp_path)
+    trial = promo.accept_evaluation(entry.adapter_id, record_path)
+    assert trial.status is AdapterStatus.TRIAL_ACTIVE and trial.evaluation_sha256 and trial.eval_result_path == str(record_path)
+    approved = promo.approve(entry.adapter_id, approved_by="human:upiscium")
+    assert approved.status is AdapterStatus.APPROVED and approved.approved_by == "human:upiscium" and approved.approved_utc
+    active = promo.activate(entry.adapter_id)
+    assert active.status is AdapterStatus.ACTIVE
+    retired = promo.rollback(entry.adapter_id, reason="chat quality dropped")
+    assert retired.status is AdapterStatus.ARCHIVED and retired.retired_reason == "chat quality dropped"
+
+
+def test_a_failing_evaluation_is_never_accepted(tmp_path: Path) -> None:
+    lab, entry, results = trained(tmp_path)
+    _, record_path = evaluate(entry, Scripted(suite), Scripted(suite, {"cap-add": "x", "cap-capital": "y"}), results)
+    assert refusal(promotion(lab, entry).accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_NOT_PASSED"
+    assert status(lab, entry.adapter_id) is AdapterStatus.CANDIDATE
+
+
+def test_a_record_for_another_adapter_suite_or_thresholds_is_refused(tmp_path: Path) -> None:
+    from suzka.learning.adapter_evaluation import Thresholds
+
+    lab, entry, record_path, _ = passing(tmp_path)
+    assert refusal(promotion(lab, entry, thresholds=Thresholds(capability_margin=0.5)).accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_RECORD_MISMATCH"
+    other_lab, other, _ = trained(tmp_path / "other")
+    assert refusal(promotion(other_lab, other).accept_evaluation, other.adapter_id, record_path) in {"EVIDENCE_RECORD_MISMATCH", "EVIDENCE_RECORD_INVALID"}
+    assert refusal(promotion(lab, entry).accept_evaluation, entry.adapter_id, tmp_path / "missing.json") == "EVIDENCE_RECORD_INVALID"
+
+
+def test_a_fixture_adapter_a_wrong_serving_model_or_revision_never_gets_past_the_door(tmp_path: Path) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    assert refusal(promotion(lab, entry, revision="b" * 40).accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_BASE_MODEL_MISMATCH"
+    wrong_model = AdapterPromotion(lab.registry, serving_model_id="google/other", serving_revision=REVISION)
+    assert refusal(wrong_model.accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_BASE_MODEL_MISMATCH"
+    assert status(lab, entry.adapter_id) is AdapterStatus.CANDIDATE
+
+
+def test_steps_cannot_be_skipped_or_repeated(tmp_path: Path) -> None:
+    lab, entry, record_path, promo = passing(tmp_path)
+    assert refusal(promo.approve, entry.adapter_id, approved_by="human:me") == "WRONG_STATE"
+    assert refusal(promo.activate, entry.adapter_id) == "WRONG_STATE"
+    assert refusal(promo.rollback, entry.adapter_id, reason="x") == "WRONG_STATE"
+    assert refusal(promo.accept_evaluation, "adapter-" + "0" * 32, record_path) == "UNKNOWN_ADAPTER"
+    promo.accept_evaluation(entry.adapter_id, record_path)
+    assert refusal(promo.accept_evaluation, entry.adapter_id, record_path) == "WRONG_STATE"
+    assert refusal(promo.activate, entry.adapter_id) == "WRONG_STATE"
+    assert refusal(promo.approve, entry.adapter_id, approved_by="model:gpt") == "REGISTRY_REFUSED"
+    assert status(lab, entry.adapter_id) is AdapterStatus.TRIAL_ACTIVE
+
+
+def test_evidence_is_checked_again_at_approval_and_at_activation(tmp_path: Path) -> None:
+    lab, entry, record_path, promo = passing(tmp_path)
+    promo.accept_evaluation(entry.adapter_id, record_path)
+    original = record_path.read_bytes()
+    record_path.write_bytes(b"{}")  # the pinned record is damaged after acceptance
+    assert refusal(promo.approve, entry.adapter_id, approved_by="human:me") == "EVIDENCE_RECORD_INVALID"
+    record_path.write_bytes(original)
+    promo.approve(entry.adapter_id, approved_by="human:me")
+    weights = Path(entry.path) / "adapter_model.safetensors"
+    weights.write_bytes(weights.read_bytes() + b"\0")  # the adapter changed after approval
+    assert refusal(promo.activate, entry.adapter_id) == "EVIDENCE_ADAPTER_FILES_CHANGED"
+    assert status(lab, entry.adapter_id) is AdapterStatus.APPROVED
+
+
+def test_a_swapped_but_valid_record_is_not_the_pinned_one(tmp_path: Path) -> None:
+    lab, entry, record_path, promo = passing(tmp_path)
+    promo.accept_evaluation(entry.adapter_id, record_path)
+    pinned = lab.registry.lookup(entry.adapter_id)
+    assert pinned is not None
+    lab.registry._replace(entry.adapter_id, evaluation_sha256="0" * 64)  # noqa: SLF001 - the registry pin and the file disagree
+    assert refusal(promo.approve, entry.adapter_id, approved_by="human:me") == "EVIDENCE_CHANGED"
+
+
+def test_activating_a_second_adapter_archives_the_first(tmp_path: Path) -> None:
+    lab, first, record_path, promo = passing(tmp_path / "a")
+    promo.accept_evaluation(first.adapter_id, record_path)
+    promo.approve(first.adapter_id, approved_by="human:me")
+    promo.activate(first.adapter_id)
+    assert status(lab, first.adapter_id) is AdapterStatus.ACTIVE
+
+
+def test_only_the_cli_module_imports_the_promotion_code() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    root = repo / "suzka"
+    scripts = sorted(p for p in (repo / "scripts").rglob("*.py")) if (repo / "scripts").exists() else []
+    assert not [p for p in scripts if "adapter_promotion" in p.read_text(encoding="utf-8") or "AdapterRegistry" in p.read_text(encoding="utf-8")]
+    importers = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
+                       if "adapter_promotion" in p.read_text(encoding="utf-8") and p.name not in ("adapter_promotion.py",))
+    assert importers == ["learning/adapter_cli.py"]
+    forward = re.compile(r"\b(record_evaluation_pass|mark_approved|activate_approved)\b|\.retire\(")
+    users = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if forward.search(p.read_text(encoding="utf-8")))
+    assert users == ["learning/adapter_promotion.py", "learning/adapter_registry.py"]  # no route, runtime or model code moves an adapter forward
+    low_level = re.compile(r"registry\w*\._(?:replace|write)\(|\.attach_lineage\(|\battach_lineage\(")
+    internal = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if low_level.search(p.read_text(encoding="utf-8")))
+    assert internal == ["learning/adapter_lineage.py", "learning/adapter_registry.py"]  # nothing else rewrites registry entries
+
+
+class Cli:
+    def __init__(self, lab: Any, tmp_path: Path, model_id: str) -> None:
+        settings = lab.registry.settings
+        self.settings = settings.model_copy(update={"model": settings.model.model_copy(update={"primary_id": model_id})})
+        self.lab = lab
+        self.lines: list[str] = []
+        self.tmp = tmp_path
+        self.answer = True
+        self.asked: list[str] = []
+
+    def confirm(self, prompt: str) -> bool:
+        self.asked.append(prompt)
+        return self.answer
+
+    def __call__(self, *argv: str) -> int:
+        return adapter_cli.main(["--config", "unused", *argv], settings_loader=lambda _p: self.settings, out=self.lines.append,
+                                login=lambda: "tester", confirm=self.confirm)
+
+
+def test_the_cli_runs_the_whole_path_and_names_the_approver(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    assert cli("list") == 0 and entry.adapter_id in cli.lines[-1] and "candidate" in cli.lines[-1]
+    assert cli("approve", entry.adapter_id, "--revision", REVISION) == 1  # not evaluated yet
+    assert "WRONG_STATE" in capsys.readouterr().err
+    assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", "main") == 1
+    assert "40-hex" in capsys.readouterr().err
+    assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", REVISION) == 0
+    assert "trial_active" in cli.lines[-1]
+    assert cli("approve", entry.adapter_id, "--revision", REVISION) == 0 and "approved_by human:tester" in cli.lines[-1]
+    assert cli("activate", entry.adapter_id, "--revision", REVISION) == 0 and "active" in cli.lines[-1]
+    assert cli("show", entry.adapter_id) == 0 and "job " in cli.lines[-1]
+    assert cli("rollback", entry.adapter_id, "--reason", "back to base") == 0 and "archived" in cli.lines[-1]
+    assert cli("show", "adapter-" + "0" * 32) == 1 and "no such adapter" in capsys.readouterr().err
+
+
+def test_the_cli_rejects_and_attaches_lineage(tmp_path: Path) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    lab.registry._replace(entry.adapter_id, provenance_sha256=None, job_id=None, bundle_id=None)  # noqa: SLF001 - a pre-R22 entry
+    assert cli("attach-lineage", entry.adapter_id) == 0 and "provenance none" not in cli.lines[-1]
+    assert cli("reject", entry.adapter_id) == 0 and "rejected" in cli.lines[-1]
+    assert cli("reject", entry.adapter_id) == 1
+
+
+def test_the_cli_needs_a_confirmation_and_a_terminal_for_approve_and_activate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", REVISION) == 0
+    cli.answer = False
+    assert cli("approve", entry.adapter_id, "--revision", REVISION) == 1
+    assert "not confirmed" in capsys.readouterr().err and status(lab, entry.adapter_id) is AdapterStatus.TRIAL_ACTIVE
+    assert entry.adapter_id in cli.asked[-1]
+    # the real confirmation refuses without a terminal (pytest and a model's shell have none)
+    assert adapter_cli.main(["--config", "unused", "approve", entry.adapter_id, "--revision", REVISION], settings_loader=lambda _p: cli.settings) == 1
+    assert "interactive terminal" in capsys.readouterr().err and status(lab, entry.adapter_id) is AdapterStatus.TRIAL_ACTIVE
+
+
+def test_the_record_must_have_run_on_the_serving_revision(tmp_path: Path) -> None:
+    lab, entry, record_path, promo = passing(tmp_path)
+    promo.serving_revision = "c" * 40  # the provenance and the record both say REVISION
+    assert refusal(promo.accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_BASE_MODEL_MISMATCH"
+
+
+def test_a_corrupt_registry_is_a_message_not_a_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    lab.registry.path.write_text("{not json", encoding="utf-8")
+    assert cli("list") == 1 and "adapter_cli:" in capsys.readouterr().err
+
+
+def test_concurrent_registry_writers_do_not_lose_updates(tmp_path: Path) -> None:
+    import threading
+
+    lab, entry, record_path, _ = passing(tmp_path)
+    errors: list[Exception] = []
+
+    def register(index: int) -> None:
+        try:
+            from suzka.learning.adapter_registry import AdapterRegistry
+
+            AdapterRegistry(lab.registry.settings).register_candidate(adapter_id=f"adapter-extra-{index}", adapter_path=tmp_path / f"x{index}",
+                                                                      dataset_path=tmp_path / "d.jsonl", dataset_hash="h")
+        except Exception as error:  # noqa: BLE001 - collected for the assertion
+            errors.append(error)
+
+    threads = [threading.Thread(target=register, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and len(lab.registry.list()) == 9

@@ -24,79 +24,71 @@ def test_candidate_registration_writes_registry_entry(tmp_path: Path) -> None:
     assert registry.lookup("adapter-a") == entry
 
 
-def test_candidate_can_become_trial_active_when_score_is_high_enough(tmp_path: Path) -> None:
+def test_no_forward_step_works_without_its_evidence(tmp_path: Path) -> None:
     registry = _registry_with_candidate(tmp_path, "adapter-a")
+    registry.register_candidate(adapter_id="adapter-old", adapter_path=tmp_path / "old", dataset_path=tmp_path / "d.jsonl", dataset_hash="h")
 
-    entry = registry.apply_evaluation("adapter-a", score=0.9, result_path=tmp_path / "eval.json")
+    with pytest.raises(ValueError, match="no recorded origin"):
+        registry.record_evaluation_pass("adapter-old", record_sha256="a" * 64, record_path=tmp_path / "eval.json")
+    with pytest.raises(ValueError, match="no passing evaluation"):
+        registry.mark_approved("adapter-a", approved_by="human:me")
+    with pytest.raises(ValueError, match="not been approved"):
+        registry.activate_approved("adapter-a")
+    assert registry.lookup("adapter-a").status == AdapterStatus.CANDIDATE
+    for removed in ("apply_evaluation", "approve", "activate", "transition"):
+        assert not hasattr(registry, removed)  # the unverified paths are gone, not merely unused
 
-    assert entry.status == AdapterStatus.TRIAL_ACTIVE
-    assert entry.eval_score == 0.9
 
-
-def test_candidate_below_reject_threshold_becomes_rejected(tmp_path: Path) -> None:
+def test_the_forward_steps_record_their_evidence_and_the_previous_active_is_archived(tmp_path: Path) -> None:
     registry = _registry_with_candidate(tmp_path, "adapter-a")
+    _walk_to_approved(registry, "adapter-a")
+    first = registry.activate_approved("adapter-a")
+    assert first.status == AdapterStatus.ACTIVE and first.approved_by == "human:me" and first.replaces is None
+    registry.register_candidate(adapter_id="adapter-b", adapter_path=tmp_path / "adapter-b", dataset_path=tmp_path / "d.jsonl",
+                                dataset_hash="hash-b", provenance_sha256="b" * 64, job_id="job-b", bundle_id="bundle-b")
+    _walk_to_approved(registry, "adapter-b")
 
-    entry = registry.apply_evaluation("adapter-a", score=0.1, result_path=tmp_path / "eval.json")
+    second = registry.activate_approved("adapter-b")
 
-    assert entry.status == AdapterStatus.REJECTED
+    assert second.replaces == "adapter-a" and second.status == AdapterStatus.ACTIVE
+    old = registry.lookup("adapter-a")
+    assert old.status == AdapterStatus.ARCHIVED and old.retired_reason == "replaced by adapter-b"
 
 
-def test_mid_range_score_leaves_adapter_as_candidate(tmp_path: Path) -> None:
+def test_rollback_archives_the_active_adapter_with_a_reason(tmp_path: Path) -> None:
     registry = _registry_with_candidate(tmp_path, "adapter-a")
+    _walk_to_approved(registry, "adapter-a")
+    registry.activate_approved("adapter-a")
 
-    entry = registry.apply_evaluation("adapter-a", score=0.6, result_path=tmp_path / "eval.json")
+    retired = registry.retire("adapter-a", reason="quality regression seen in chat")
 
-    assert entry.status == AdapterStatus.CANDIDATE
-
-
-def test_manual_approval_changes_trial_active_to_approved(tmp_path: Path) -> None:
-    registry = _registry_with_candidate(tmp_path, "adapter-a")
-    registry.apply_evaluation("adapter-a", score=0.9, result_path=tmp_path / "eval.json")
-
-    entry = registry.approve("adapter-a", notes="manual approval")
-
-    assert entry.status == AdapterStatus.APPROVED
-    assert entry.notes == "manual approval"
-
-
-def test_activation_changes_approved_to_active(tmp_path: Path) -> None:
-    registry = _registry_with_candidate(tmp_path, "adapter-a")
-    registry.apply_evaluation("adapter-a", score=0.9, result_path=tmp_path / "eval.json")
-    registry.approve("adapter-a")
-
-    entry = registry.activate("adapter-a")
-
-    assert entry.status == AdapterStatus.ACTIVE
-
-
-def test_existing_active_adapter_becomes_archived_when_new_adapter_activates(tmp_path: Path) -> None:
-    registry = _registry_with_candidate(tmp_path, "adapter-a")
-    registry.apply_evaluation("adapter-a", score=0.9, result_path=tmp_path / "eval-a.json")
-    registry.approve("adapter-a")
-    registry.activate("adapter-a")
-    registry.register_candidate(
-        adapter_id="adapter-b",
-        adapter_path=tmp_path / "adapter-b",
-        dataset_path=tmp_path / "dataset-b.jsonl",
-        dataset_hash="hash-b",
-    )
-    registry.apply_evaluation("adapter-b", score=0.9, result_path=tmp_path / "eval-b.json")
-    registry.approve("adapter-b")
-
-    registry.activate("adapter-b")
-
-    assert registry.lookup("adapter-a").status == AdapterStatus.ARCHIVED
-    assert registry.lookup("adapter-b").status == AdapterStatus.ACTIVE
-
-
-def test_invalid_transitions_raise_errors(tmp_path: Path) -> None:
-    registry = _registry_with_candidate(tmp_path, "adapter-a")
-
+    assert retired.status == AdapterStatus.ARCHIVED and retired.retired_reason == "quality regression seen in chat"
+    with pytest.raises(ValueError, match="plain line"):
+        registry.retire("adapter-a", reason="two\nlines")
     with pytest.raises(ValueError, match="Invalid adapter status transition"):
-        registry.activate("adapter-a")
+        registry.retire("adapter-a", reason="again")
 
+
+def test_the_approver_must_be_a_named_human_and_rejection_is_always_allowed_before_active(tmp_path: Path) -> None:
+    registry = _registry_with_candidate(tmp_path, "adapter-a")
+    registry.record_evaluation_pass("adapter-a", record_sha256="a" * 64, record_path=tmp_path / "eval.json")
+    for bad in ("me", "human:", "model:gpt", "human:a b"):
+        with pytest.raises(ValueError, match="named human"):
+            registry.mark_approved("adapter-a", approved_by=bad)
+    assert registry.reject("adapter-a").status == AdapterStatus.REJECTED
     with pytest.raises(ValueError, match="Invalid adapter status transition"):
-        registry.approve("adapter-a")
+        registry.reject("adapter-a")
+
+
+def test_a_malformed_evaluation_digest_is_refused(tmp_path: Path) -> None:
+    registry = _registry_with_candidate(tmp_path, "adapter-a")
+    with pytest.raises(ValueError, match="malformed"):
+        registry.record_evaluation_pass("adapter-a", record_sha256="short", record_path=tmp_path / "eval.json")
+
+
+def _walk_to_approved(registry: AdapterRegistry, adapter_id: str) -> None:
+    registry.record_evaluation_pass(adapter_id, record_sha256="a" * 64, record_path=registry.path.parent / "eval.json")
+    registry.mark_approved(adapter_id, approved_by="human:me")
 
 
 def _registry_with_candidate(tmp_path: Path, adapter_id: str) -> AdapterRegistry:
@@ -106,6 +98,9 @@ def _registry_with_candidate(tmp_path: Path, adapter_id: str) -> AdapterRegistry
         adapter_path=tmp_path / adapter_id,
         dataset_path=tmp_path / "dataset.jsonl",
         dataset_hash="hash",
+        provenance_sha256="a" * 64,
+        job_id="job-a",
+        bundle_id="bundle-a",
     )
     return registry
 

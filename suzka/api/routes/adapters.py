@@ -1,12 +1,12 @@
 """Adapter lifecycle routes."""
 
+from typing import NoReturn
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from suzka.api.dependencies import (
     get_adapter_registry,
     get_agent_runtime,
-    get_api_settings,
-    get_model_provider,
 )
 from suzka.api.runtime_execution import execute
 from suzka.api.schemas.adapter import (
@@ -15,20 +15,36 @@ from suzka.api.schemas.adapter import (
     AdapterListResponse,
     AdapterResponse,
 )
-from suzka.config import Settings
 from suzka.learning import (
     AdapterEntry,
-    AdapterEvaluator,
     AdapterRegistry,
     AdapterStatus,
 )
-from suzka.models import ModelProvider
 from suzka.runtime import AgentEventSource, AgentEventType, AgentRuntime
 
 
 router = APIRouter(
     prefix="/api/adapters", tags=["adapters"]
 )
+
+# R22c (#532, D9): evaluating, approving and activating an adapter are the Human's, run with the CLI on the host
+# (``python -m suzka.learning.adapter_cli``) on verified evidence.  A request cannot supply a score or a verdict.
+HUMAN_CLI_ONLY = (
+    "this step is performed by the Human with the adapter CLI on the host, not through the API"
+)
+
+
+def _human_cli_only() -> NoReturn:
+    raise ValueError(HUMAN_CLI_ONLY)
+
+
+def _reject_candidate(registry: AdapterRegistry, adapter_id: str) -> AdapterEntry:
+    """A request may only turn down a plain candidate; an adapter that passed evaluation or was approved is the Human's."""
+
+    entry = registry.lookup(adapter_id)
+    if entry is not None and entry.status is not AdapterStatus.CANDIDATE:
+        raise ValueError(HUMAN_CLI_ONLY)
+    return registry.reject(adapter_id)
 
 
 @router.get("", response_model=AdapterListResponse)
@@ -44,35 +60,18 @@ def list_adapters(
 def evaluate_adapter(
     adapter_id: str,
     request: AdapterEvaluateRequest,
-    settings: Settings = Depends(get_api_settings),
-    registry: AdapterRegistry = Depends(get_adapter_registry),
-    provider: ModelProvider = Depends(get_model_provider),
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> AdapterEvaluateResponse:
-    def evaluate_and_read_entry():
-        result = AdapterEvaluator(settings, registry).evaluate(
-            adapter_id,
-            provider,
-            deterministic_score=request.deterministic_score,
-        )
-        return result, registry.lookup(adapter_id)
-
     try:
-        result, entry = execute(
+        execute(
             runtime,
             AgentEventType.ADAPTER_EVALUATE,
             AgentEventSource.API_ADAPTER_EVALUATE,
-            evaluate_and_read_entry,
+            _human_cli_only,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return AdapterEvaluateResponse(
-        adapter_id=result.adapter_id,
-        score=result.score,
-        decision=result.decision.value,
-        result_path=result.result_path,
-        status="" if entry is None else entry.status.value,
-    )
+    raise HTTPException(status_code=400, detail=HUMAN_CLI_ONLY)  # unreachable: the step above always refuses
 
 
 @router.post("/{adapter_id}/trial", response_model=AdapterResponse)
@@ -96,7 +95,7 @@ def approve_adapter(
                 runtime,
                 AgentEventType.ADAPTER_UPDATE,
                 AgentEventSource.API_ADAPTER_APPROVE,
-                lambda: registry.approve(adapter_id),
+                _human_cli_only,
             )
         )
     except ValueError as exc:
@@ -115,7 +114,7 @@ def activate_adapter(
                 runtime,
                 AgentEventType.ADAPTER_UPDATE,
                 AgentEventSource.API_ADAPTER_ACTIVATE,
-                lambda: registry.activate(adapter_id),
+                _human_cli_only,
             )
         )
     except ValueError as exc:
@@ -148,7 +147,7 @@ def _transition(
                 runtime,
                 AgentEventType.ADAPTER_UPDATE,
                 source,
-                lambda: registry.transition(adapter_id, status),
+                (lambda: _reject_candidate(registry, adapter_id)) if status is AdapterStatus.REJECTED else _human_cli_only,
             )
         )
     except ValueError as exc:
@@ -168,4 +167,8 @@ def adapter_response(entry: AdapterEntry) -> AdapterResponse:
         created_at=entry.created_at,
         updated_at=entry.updated_at,
         notes=entry.notes,
+        provenance_sha256=entry.provenance_sha256,
+        evaluation_sha256=entry.evaluation_sha256,
+        approved_by=entry.approved_by,
+        retired_reason=entry.retired_reason,
     )

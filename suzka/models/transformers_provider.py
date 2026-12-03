@@ -12,7 +12,9 @@ from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndByte
 from suzka.config import Settings
 
 
-LOADABLE_ADAPTER_STATES = {"trial_active", "approved", "active"}
+# R22c (#532): only an adapter the Human activated may be loaded.  ("trial_active" now means "passed evaluation, awaiting
+# approval", "approved" means "not yet activated".)  The verified loader of 22d re-checks lineage and evidence as well.
+LOADABLE_ADAPTER_STATES = {"active"}
 # Completion cue that ends PromptBuilder output; the chat template supplies its own turn start.
 PLAIN_ASSISTANT_CUE = "\nAssistant:"
 # Gemma 4 thought channel markers: <|channel>thought\n ... <channel|>answer
