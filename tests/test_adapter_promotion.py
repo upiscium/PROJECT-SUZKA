@@ -309,3 +309,26 @@ def test_evaluate_checks_the_arguments_and_reads_private_canaries(tmp_path: Path
     assert "privacy     FAIL" in "\n".join(cli.lines) and "my-private-marker-123" not in "\n".join(cli.lines)
     assert adapter_cli.main(["--config", "unused", "evaluate", entry.adapter_id, "--revision", "main"], settings_loader=lambda _p: cli.settings) == 1
     assert "40-hex" in capsys.readouterr().err
+
+
+def test_evaluate_rejects_bad_token_limits_and_reports_unreadable_canaries_and_a_failed_model_load(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+
+    def run(*extra: str, factory: Any = lambda s: FakeModel()) -> int:
+        return adapter_cli.main(["--config", "unused", "evaluate", entry.adapter_id, "--revision", REVISION, *extra],
+                                settings_loader=lambda _p: cli.settings, out=cli.lines.append, provider_factory=factory)
+
+    for bad in ("0", "1025"):
+        assert run("--max-new-tokens", bad) == 1 and "between 1 and 1024" in capsys.readouterr().err
+    assert run("--extra-canaries", str(tmp_path / "missing.txt")) == 1 and "adapter_cli:" in capsys.readouterr().err
+    empty = tmp_path / "empty.txt"
+    empty.write_text("\n", encoding="utf-8")
+    assert run("--extra-canaries", str(empty)) == 0 and any("no private canary is applied" in line for line in cli.lines)
+
+    def broken(settings: Any) -> Any:
+        raise MemoryError("CUDA out of memory")
+
+    assert run(factory=broken) == 1
+    err = capsys.readouterr().err
+    assert "could not be loaded: MemoryError" in err and "CUDA out of memory" not in err

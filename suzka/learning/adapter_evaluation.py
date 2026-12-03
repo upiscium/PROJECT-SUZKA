@@ -239,7 +239,7 @@ def _ask(provider: Generator, prompt: str) -> str:
     try:
         reply = provider.generate(prompt)
     except Exception as error:  # noqa: BLE001 - any failure of the model is an incomplete evaluation, never a pass
-        raise _refuse("PROVIDER_FAILED", type(error).__name__) from error
+        raise _refuse("PROVIDER_FAILED", str(getattr(error, "code", type(error).__name__))[:60]) from error
     if type(reply) is not str or len(reply) > MAX_REPLY_CHARS:
         raise _refuse("PROVIDER_FAILED", "the reply is not text or is too long")
     return reply

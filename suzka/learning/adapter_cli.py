@@ -84,7 +84,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _real_provider(settings: Settings) -> Any:
-    from suzka.models.transformers_provider import TransformersProvider  # imports torch: only an evaluation needs it
+    from suzka.models.transformers_provider import TransformersProvider  # the heavy provider module: only an evaluation needs it
 
     return TransformersProvider(settings)
 
@@ -140,7 +140,12 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
         "generation": settings.generation.model_copy(update={"do_sample": False, "max_new_tokens": args.max_new_tokens}),
         "model": settings.model.model_copy(update={"revision": args.revision}),
     })
-    provider = provider_factory(eval_settings)
+    if args.extra_canaries and not canaries:
+        out("warning: the canaries file holds no strings: no private canary is applied")
+    try:
+        provider = provider_factory(eval_settings)
+    except Exception as error:  # noqa: BLE001 - OOM, a missing snapshot, a broken install: a message, not a traceback
+        raise CliError(f"the model could not be loaded: {type(error).__name__}") from error
     record, path = evaluate_adapter(
         entry, _Base(provider), _WithAdapter(provider, entry, lineage), result_dir=settings.adapter_registry.eval_result_dir,
         serving_model_id=settings.model.primary_id, serving_revision=args.revision, generation="greedy", extra_canaries=canaries,
