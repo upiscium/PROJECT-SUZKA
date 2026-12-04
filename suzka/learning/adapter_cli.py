@@ -159,17 +159,17 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
     except Exception as error:  # noqa: BLE001 - OOM, a missing snapshot, a broken install: a message, not a traceback
         raise CliError(f"the model could not be loaded: {type(error).__name__}") from error
     wanted = set(args.show_replies or ())
-    shown: list[tuple[str, str, str]] = []
+    shown: list[tuple[str, str, str, str]] = []
     record, path = evaluate_adapter(
         entry, _Base(provider), _WithAdapter(provider, entry, lineage), result_dir=settings.adapter_registry.eval_result_dir,
         serving_model_id=settings.model.primary_id, serving_revision=args.revision, generation="greedy", extra_canaries=canaries,
-        reply_sink=(lambda which, case, reply: shown.append((which, case, reply)) if case in wanted else None) if wanted else None,
+        reply_sink=(lambda which, case, reply, note: shown.append((which, case, reply, note)) if case in wanted else None) if wanted else None,
     )
     out(f"evaluation {record.overall}: {path}")
     for line in _summary(record):
         out(line)
-    for which, case, reply in shown:
-        out(f"--- {which} {case} ---")
+    for which, case, reply, note in shown:
+        out(f"--- {which} {case} ---" + (f"  [{note}]" if note else ""))
         out(_CONTROL.sub("?", reply))
     if wanted:
         out("(replies above are shown for you only: they are not in the record)")

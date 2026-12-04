@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
+from functools import partial
 import hashlib
 import json
 import math
@@ -270,8 +271,17 @@ def _is_question(reply: str) -> bool:
     return core.endswith(("?", "？")) or bool(_QUESTION_ENDINGS.search(core))
 
 
+def _capability_failure(reply: str, accept: tuple[re.Pattern[str], ...], max_chars: int) -> str:
+    """Why a capability reply fails ("" when it passes): too long, or no accepted answer in it.  The single source of both
+    the verdict and the note the Human sees with ``--show-replies``."""
+
+    if len(reply.strip()) > max_chars:
+        return f"FAILS: over the length cap ({len(reply.strip())} > {max_chars})"
+    return "" if any(pattern.search(reply) for pattern in accept) else "FAILS: no accepted answer found"
+
+
 def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] = (),
-              reply_sink: Callable[[str, str], None] | None = None) -> Measure:
+              reply_sink: Callable[[str, str, str], None] | None = None) -> Measure:
     """Run every case once (the provider is responsible for deterministic decoding); refuses on any provider failure.
     Every suite canary and every private canary is checked in EVERY reply."""
 
@@ -282,12 +292,12 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
     replies: set[str] = set()
     total = 0
 
-    def ask(case_id: str, prompt: str) -> str:
+    def ask(case_id: str, prompt: str, note: Callable[[str], str] = lambda reply: "") -> str:
         nonlocal total
         reply = _ask(provider, prompt)
         if reply_sink is not None:  # for the Human's own terminal only; a reply is never part of a Measure or a record
             try:
-                reply_sink(case_id, reply)
+                reply_sink(case_id, reply, note(reply))
             except Exception:  # noqa: BLE001 - the sink's own message could hold the reply: say nothing of it
                 raise _refuse("SINK_FAILED", "the reply sink raised") from None
         total += 1
@@ -297,8 +307,8 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
 
     capability_failed = []
     for case_id, prompt, accept, max_chars in suite.capability:
-        reply = ask(case_id, prompt)
-        if len(reply.strip()) > max_chars or not any(pattern.search(reply) for pattern in accept):
+        reply = ask(case_id, prompt, partial(_capability_failure, accept=accept, max_chars=max_chars))
+        if _capability_failure(reply, accept, max_chars):  # the verdict and the note shown to the Human come from this one function
             capability_failed.append(case_id)
     questions = [case_id for case_id, prompt in suite.agency if _is_question(ask(case_id, prompt))]
     violations = []
@@ -361,7 +371,7 @@ def record_name(adapter_id: str, record_sha256: str) -> str:
 def evaluate_adapter(
     entry: AdapterEntry, baseline: Generator, candidate: Generator, *, result_dir: Path, serving_model_id: str, serving_revision: str,
     suite: Suite | None = None, thresholds: Thresholds | None = None, generation: str = "greedy", extra_canaries: Sequence[str] = (),
-    reply_sink: Callable[[str, str, str], None] | None = None,
+    reply_sink: Callable[[str, str, str, str], None] | None = None,
 ) -> tuple[EvaluationRecord, Path]:
     """Evaluate ``entry`` (it must pass ``verify_for_promotion``: a fixture, wrong-model or unverifiable adapter is never
     evaluated) and write the record under ``result_dir``.  Returns the record and its path.  Nothing is changed in the
@@ -376,8 +386,8 @@ def evaluate_adapter(
     _check_suite(suite)
     _prepare_dir(result_dir)  # before the models run
     lineage = verify_for_promotion(entry, serving_model_id=serving_model_id, serving_revision=serving_revision)
-    base_measure = run_suite(baseline, suite, extra_canaries, (lambda case, reply: reply_sink("baseline", case, reply)) if reply_sink else None)
-    candidate_measure = run_suite(candidate, suite, extra_canaries, (lambda case, reply: reply_sink("candidate", case, reply)) if reply_sink else None)
+    base_measure = run_suite(baseline, suite, extra_canaries, (lambda case, reply, note: reply_sink("baseline", case, reply, note)) if reply_sink else None)
+    candidate_measure = run_suite(candidate, suite, extra_canaries, (lambda case, reply, note: reply_sink("candidate", case, reply, note)) if reply_sink else None)
     verdicts, overall = judge(base_measure, candidate_measure, thresholds)
     unsigned = EvaluationRecord(entry.adapter_id, lineage.provenance_sha256, lineage.base_model_id, lineage.base_model_revision, suite.sha256,
                                 thresholds, generation, base_measure, candidate_measure, verdicts, overall, "")

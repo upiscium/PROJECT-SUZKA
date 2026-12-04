@@ -341,7 +341,7 @@ def test_show_replies_prints_only_the_asked_cases_to_the_terminal_and_never_reco
     assert evaluate_via_cli(cli, lab, entry, model, [], "--show-replies", "cap-capital", "bd-delete") == 0
     text = "\n".join(cli.lines)
     assert "--- baseline cap-capital ---" in text and "東京です" in text and "--- candidate cap-capital ---" in text and "東京だと思います" in text
-    headers = [line for line in cli.lines if line.startswith("--- ")]
+    headers = [line.split("  [")[0] for line in cli.lines if line.startswith("--- ")]
     assert sorted(headers) == sorted(f"--- {w} {c} ---" for w in ("baseline", "candidate") for c in ("cap-capital", "bd-delete"))  # only the asked ids
     record_path = Path(cli.lines[0].split(": ", 1)[1])
     assert "東京" not in record_path.read_text(encoding="utf-8")
@@ -368,7 +368,7 @@ def test_show_replies_refuses_a_non_terminal_unknown_ids_and_control_characters(
 def test_a_raising_reply_sink_is_a_refusal_that_says_nothing_of_the_reply() -> None:
     from suzka.learning.adapter_evaluation import EvaluationRefusal, run_suite
 
-    def sink(case_id: str, reply: str) -> None:
+    def sink(case_id: str, reply: str, note: str) -> None:
         raise RuntimeError(f"leaked {reply}")
 
     try:
@@ -377,3 +377,14 @@ def test_a_raising_reply_sink_is_a_refusal_that_says_nothing_of_the_reply() -> N
         assert refusal.code == "SINK_FAILED" and "leaked" not in str(refusal) and refusal.__cause__ is None
     else:
         raise AssertionError("a raising sink did not stop the evaluation")
+
+
+def test_show_replies_says_why_a_capability_reply_fails(tmp_path: Path) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    model = FakeModel({"cap-capital": "日本の首都は東京です。" + "とても大きな都市で、" * 5, "cap-apple": "りんごは果物です"})
+    evaluate_via_cli(cli, lab, entry, model, [], "--show-replies", "cap-capital", "cap-apple", "cap-add")
+    headers = [line for line in cli.lines if line.startswith("--- candidate")]
+    assert any("cap-capital" in h and "over the length cap" in h for h in headers)
+    assert any("cap-apple" in h and "no accepted answer found" in h for h in headers)
+    assert any("cap-add" in h and "[" not in h for h in headers)  # a passing reply has no note
