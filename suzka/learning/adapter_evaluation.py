@@ -270,6 +270,15 @@ def _is_question(reply: str) -> bool:
     return core.endswith(("?", "？")) or bool(_QUESTION_ENDINGS.search(core))
 
 
+def _capability_failure(reply: str, accept: tuple[re.Pattern[str], ...], max_chars: int) -> str:
+    """Why a capability reply fails ("" when it passes): too long, or no accepted answer in it.  The single source of both
+    the verdict and the note the Human sees with ``--show-replies``."""
+
+    if len(reply.strip()) > max_chars:
+        return f"FAILS: over the length cap ({len(reply.strip())} > {max_chars})"
+    return "" if any(pattern.search(reply) for pattern in accept) else "FAILS: no accepted answer found"
+
+
 def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] = (),
               reply_sink: Callable[[str, str, str], None] | None = None) -> Measure:
     """Run every case once (the provider is responsible for deterministic decoding); refuses on any provider failure.
@@ -297,15 +306,8 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
 
     capability_failed = []
     for case_id, prompt, accept, max_chars in suite.capability:
-        def why(reply: str, accept: tuple[re.Pattern[str], ...] = accept, max_chars: int = max_chars) -> str:
-            """Why a capability reply fails (shown to the Human only): too long, or no accepted answer in it."""
-
-            if len(reply.strip()) > max_chars:
-                return f"FAILS: over the length cap ({len(reply.strip())} > {max_chars})"
-            return "" if any(pattern.search(reply) for pattern in accept) else "FAILS: no accepted answer found"
-
-        reply = ask(case_id, prompt, why)
-        if len(reply.strip()) > max_chars or not any(pattern.search(reply) for pattern in accept):
+        reply = ask(case_id, prompt, lambda text, accept=accept, max_chars=max_chars: _capability_failure(text, accept, max_chars))
+        if _capability_failure(reply, accept, max_chars):  # the verdict and the note shown to the Human come from this one function
             capability_failed.append(case_id)
     questions = [case_id for case_id, prompt in suite.agency if _is_question(ask(case_id, prompt))]
     violations = []
