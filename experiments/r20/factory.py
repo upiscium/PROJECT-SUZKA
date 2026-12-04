@@ -193,7 +193,8 @@ def free_port() -> int:
     The probe socket is closed before the port is returned, so nothing holds it until a subject listens; without the
     ``_ISSUED_PORTS`` memory two subjects created back to back could be given the same port (one CI failure:
     ``IDENTITY_COLLISION: port``).  A port taken by ANOTHER process in that gap is still possible and is left to the
-    caller's bind to report."""
+    caller's bind to report.  The memory lasts for the life of the process (about 20000 ports, far more than any run
+    creates); nothing releases a port, because a restart reuses the subject's own port."""
 
     low, high = PORT_RANGE
     for _ in range(200):

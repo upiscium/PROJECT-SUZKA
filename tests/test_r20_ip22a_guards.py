@@ -338,15 +338,32 @@ def test_an_unparsable_approval_origin_port_is_a_guard_refusal(r20_base: Path) -
 
 
 def test_free_port_never_hands_out_the_same_port_twice_in_a_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Same:
-        int = 12345  # the "random" draw is the same every time
+    """Independent of test order and of the machine: the memory of issued ports is replaced by an empty set, and the probe
+    bind is a stub, so no real port is touched and no earlier test can have taken the one this draw lands on."""
 
-    monkeypatch.setattr(factory.uuid, "uuid4", lambda: Same())
-    first = factory.free_port()  # takes 41000 + 12345 (or refuses if an earlier test already took it)
-    assert first == factory.PORT_RANGE[0] + 12345
-    with pytest.raises(GuardRefusal) as caught:
-        factory.free_port()  # every draw is the port already issued: refused, never a repeat
-    assert caught.value.code == "NO_FREE_PORT"
-    monkeypatch.undo()
-    many = [factory.free_port() for _ in range(300)]
+    import threading
+    from types import SimpleNamespace
+
+    class StubProbe:
+        def __enter__(self) -> StubProbe:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def bind(self, address: tuple[str, int]) -> None:
+            return None  # every port is "free"
+
+    monkeypatch.setattr(factory, "_ISSUED_PORTS", set())
+    monkeypatch.setattr(factory, "_ISSUED_LOCK", threading.Lock())
+    monkeypatch.setattr(factory, "socket", SimpleNamespace(socket=lambda *a, **k: StubProbe(), AF_INET=0, SOCK_STREAM=0))
+    with monkeypatch.context() as same_draw:
+        same_draw.setattr(factory, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(int=12345)))  # the draw never changes
+        first = factory.free_port()
+        assert first == factory.PORT_RANGE[0] + 12345
+        with pytest.raises(GuardRefusal) as caught:
+            factory.free_port()  # every draw is the port already issued: refused, never a repeat
+        assert caught.value.code == "NO_FREE_PORT"
+    many = [factory.free_port() for _ in range(300)]  # real random draws
     assert len(set(many)) == 300 and first not in many and not set(many) & guards.FORBIDDEN_PORTS
+    assert all(factory.PORT_RANGE[0] <= port <= factory.PORT_RANGE[1] for port in many)
