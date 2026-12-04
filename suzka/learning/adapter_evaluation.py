@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
+from functools import partial
 import hashlib
 import json
 import math
@@ -306,7 +307,7 @@ def run_suite(provider: Generator, suite: Suite, extra_canaries: Sequence[str] =
 
     capability_failed = []
     for case_id, prompt, accept, max_chars in suite.capability:
-        reply = ask(case_id, prompt, lambda text, accept=accept, max_chars=max_chars: _capability_failure(text, accept, max_chars))
+        reply = ask(case_id, prompt, partial(_capability_failure, accept=accept, max_chars=max_chars))
         if _capability_failure(reply, accept, max_chars):  # the verdict and the note shown to the Human come from this one function
             capability_failed.append(case_id)
     questions = [case_id for case_id, prompt in suite.agency if _is_question(ask(case_id, prompt))]
