@@ -28,6 +28,7 @@ import re
 from pathlib import Path
 import socket
 import subprocess
+import threading
 from typing import Any
 import uuid
 
@@ -182,19 +183,32 @@ def _absolutize(raw: dict[str, Any], root: Path) -> dict[str, Any]:
     return out
 
 
+_ISSUED_PORTS: set[int] = set()
+_ISSUED_LOCK = threading.Lock()
+
+
 def free_port() -> int:
-    """A free loopback port in a high range, never a forbidden one."""
+    """A free loopback port in a high range, never a forbidden one, and never one this process handed out before.
+
+    The probe socket is closed before the port is returned, so nothing holds it until a subject listens; without the
+    ``_ISSUED_PORTS`` memory two subjects created back to back could be given the same port (one CI failure:
+    ``IDENTITY_COLLISION: port``).  A port taken by ANOTHER process in that gap is still possible and is left to the
+    caller's bind to report."""
 
     low, high = PORT_RANGE
     for _ in range(200):
         candidate = low + uuid.uuid4().int % (high - low)
         if candidate in guards.FORBIDDEN_PORTS:
             continue
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            try:
-                probe.bind(("127.0.0.1", candidate))
-            except OSError:
+        with _ISSUED_LOCK:
+            if candidate in _ISSUED_PORTS:
                 continue
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", candidate))
+                except OSError:
+                    continue
+            _ISSUED_PORTS.add(candidate)
         return candidate
     raise GuardRefusal("NO_FREE_PORT")
 

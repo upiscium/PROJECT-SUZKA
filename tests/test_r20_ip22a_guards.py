@@ -3,12 +3,12 @@
 
 from __future__ import annotations
 
-import uuid
 import ast
 import importlib.util
 import os
 from pathlib import Path
 import sys
+import uuid
 
 import pytest
 import yaml
@@ -335,3 +335,18 @@ def test_an_unparsable_approval_origin_port_is_a_guard_refusal(r20_base: Path) -
     settings = subject.settings()
     bad = settings.model_copy(update={"r18": settings.r18.model_copy(update={"approval_origins": ["http://localhost:99999"]})})
     assert refusal_code(guards.check_settings_network, bad) == "PORT_INVALID"
+
+
+def test_free_port_never_hands_out_the_same_port_twice_in_a_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Same:
+        int = 12345  # the "random" draw is the same every time
+
+    monkeypatch.setattr(factory.uuid, "uuid4", lambda: Same())
+    first = factory.free_port()  # takes 41000 + 12345 (or refuses if an earlier test already took it)
+    assert first == factory.PORT_RANGE[0] + 12345
+    with pytest.raises(GuardRefusal) as caught:
+        factory.free_port()  # every draw is the port already issued: refused, never a repeat
+    assert caught.value.code == "NO_FREE_PORT"
+    monkeypatch.undo()
+    many = [factory.free_port() for _ in range(300)]
+    assert len(set(many)) == 300 and first not in many and not set(many) & guards.FORBIDDEN_PORTS
