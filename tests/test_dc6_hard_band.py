@@ -883,10 +883,15 @@ def test_hard_since_survives_cycle_rebuilds_and_the_ladder_runs_after_t_hard(
     status_box.append(supervisor)
     supervisor.start()
     try:
-        assert supervisor.wait_serving(5000)
+        # virtual seconds on the FakeTimebase (~1000 per real second): 60_000 is about a minute of real time at most, and the
+        # wait returns as soon as the supervisor serves, so a loaded CI shard gets room at no cost when the machine is quiet
+        assert supervisor.wait_serving(60_000)
         origin_unset = supervisor.hard_since
         assert origin_unset is None  # the band cleared: the origin is gone
-        assert len(world.watchers) >= 11  # ~600 s of 60 s re-evaluations
+        # Several re-evaluations rebuilt the cycle (about 10 on a quiet machine).  The count is NOT asserted tighter: virtual
+        # time is advanced by every waiting thread, so how many 60 s re-evaluations fit before T_hard depends on scheduling
+        # (under 12 busy loops on 8 cores ">= 11" failed in about 7 of 10 runs).  The property under test is the origin.
+        assert len(world.watchers) >= 3
         first_poll = world.compaction_times[0]
         # the first compaction came after T_hard of continuous HARD, measured
         # from the origin of the FIRST cycle (about t = 1000 on the fake clock)
