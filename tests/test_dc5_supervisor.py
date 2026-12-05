@@ -530,6 +530,40 @@ def _zombie_step(holder: dict[str, ZombieOwner]) -> Step:
     return Step(build=build)
 
 
+def test_terminal_becomes_true_only_after_the_refusal_is_published_and_r18_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``terminal`` implies the REFUSED_RUNNING phase, its reason and the closed gate (it used to be set first)."""
+
+    seen: list[tuple[Any, Any, Any]] = []
+    holder: dict[str, ZombieOwner] = {}
+    def getter(self: Any) -> bool:
+        return self.__dict__.get("_terminal_value", False)
+
+    def setter(self: Any, value: bool) -> None:
+        if value:
+            gate = getattr(self, "_probe_gate", None)
+            seen.append((self._phase, self._last_reason, None if gate is None else gate.state))
+        self.__dict__["_terminal_value"] = value
+
+    monkeypatch.setattr(SubjectSupervisor, "_terminal", property(getter, setter), raising=False)
+    exits: list[int] = []
+    sup, _cycles, _status, app = make([_zombie_step(holder), ok()], t_teardown_max_s=0.2, exit_fn=exits.append)
+    sup._probe_gate = None
+    sup.start()
+    try:
+        wait_until(phase_is(sup, SERVING))
+        sup._probe_gate = app.state.r18_gate
+        app.state.agent_runtime.fail()
+        wait_until(lambda: sup.terminal, what="the terminal state")
+        assert seen, "terminal was never set"
+        phase, reason, gate_state = seen[0]
+        assert phase is DcState.REFUSED_RUNNING and str(reason).startswith("threads_not_stopped:")
+        assert gate_state is not None and gate_state is not GateState.OPEN
+    finally:
+        if "owner" in holder:
+            holder["owner"].free()
+        sup.shutdown(timeout=2.0)
+
+
 def test_zombie_executor_means_no_in_process_restart_and_a_terminal_refusal() -> None:
     holder: dict[str, ZombieOwner] = {}
     exits: list[int] = []
