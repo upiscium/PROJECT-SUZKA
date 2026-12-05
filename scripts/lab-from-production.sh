@@ -8,7 +8,7 @@
 # keep experiments short.
 #
 # Usage (on the deploy host, as a user with sudo):
-#   scripts/lab-from-production.sh [--port N] [--timeout SECONDS] [--keep] [--r18] [--r19] -- CMD...
+#   scripts/lab-from-production.sh [--port N] [--timeout SECONDS] [--keep] [--r18] [--r19] [--chat-turns] -- CMD...
 #
 # --r18 (#411 D1 r7 §9-1, IP-17c) switches R18 on in the LAB only, for an
 # approval-relevant run started with the Human's own privileges (attended, HD-15):
@@ -18,6 +18,9 @@
 # pattern this script already uses. Approve through a tunnel:
 #   ssh -L PORT:127.0.0.1:PORT <host>   then   http://localhost:PORT/api/r18/approve
 # Without --r18 the lab is unchanged.
+#
+# --chat-turns switches the durable chat turns (R23, POST /api/chat/turns) on in the LAB config only; the deployed code
+# must already contain R23 (it is disabled by default there). Production config is only read.
 #
 # --r19 rehearses R19 before it is enabled in production. R19 on in the LAB
 # only: the Scheduler thread runs, Wakes are materialized from the subject's
@@ -48,6 +51,7 @@ TIMEOUT=3600
 KEEP=0
 R18=0
 R19=0
+CHAT_TURNS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -56,12 +60,13 @@ while [[ $# -gt 0 ]]; do
     --keep) KEEP=1; shift ;;
     --r18) R18=1; shift ;;
     --r19) R19=1; shift ;;
+    --chat-turns) CHAT_TURNS=1; shift ;;
     --) shift; break ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
 if [[ $# -eq 0 ]]; then
-  printf 'usage: %s [--port N] [--timeout S] [--keep] [--r18] [--r19] -- CMD...\n' "$0" >&2
+  printf 'usage: %s [--port N] [--timeout S] [--keep] [--r18] [--r19] [--chat-turns] -- CMD...\n' "$0" >&2
   exit 2
 fi
 if ! [[ "${PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
@@ -131,6 +136,9 @@ if [[ "${R18}" == 1 ]]; then
 fi
 if [[ "${R19}" == 1 ]]; then
   PREPARE_ARGS+=(--r19)
+fi
+if [[ "${CHAT_TURNS}" == 1 ]]; then
+  PREPARE_ARGS+=(--chat-turns)
 fi
 PREPARED="$(sudo -u "${SERVICE_USER}" env -i "${SERVICE_ENV[@]}" PYTHONPATH="${PROD_ROOT}" \
   "${PYTHON}" "${LAB}/lab_prepare.py" "${PREPARE_ARGS[@]}")"
