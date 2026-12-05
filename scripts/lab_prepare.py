@@ -1,7 +1,7 @@
 """Write and check the lab config for scripts/lab-from-production.sh.
 
 Run with the deployed interpreter, so the checks see the same Settings the
-lab server will load. Usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19]
+lab server will load. Usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19] [--chat-turns]
 
 Refuses (exit 1) unless every Path in the parsed lab settings stays inside
 LAB_DIR and the lab port differs from the production port.
@@ -88,6 +88,15 @@ def _r19_overrides(raw: dict[str, Any]) -> None:
     raw["r19"] = section
 
 
+def _chat_turns_overrides(raw: dict[str, Any]) -> None:
+    """Switch the durable chat turns (R23) on in the raw lab dict, keeping the other chat_turns settings."""
+
+    section = raw.get("chat_turns")
+    section = dict(section) if isinstance(section, dict) else {}
+    section["enabled"] = True
+    raw["chat_turns"] = section
+
+
 def _r19_problems(settings: Any) -> list[str]:
     """The ``--r19`` checks, over the parsed lab settings."""
 
@@ -154,11 +163,12 @@ def _refusal_reasons(error: ValueError) -> str:
 
 
 def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
-    if any(flag not in ("--r18", "--r19") for flag in flags):
-        print("usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19]", file=sys.stderr)
+    if any(flag not in ("--r18", "--r19", "--chat-turns") for flag in flags):
+        print("usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19] [--chat-turns]", file=sys.stderr)
         return 2
     r18 = "--r18" in flags
     r19 = "--r19" in flags
+    chat_turns = "--chat-turns" in flags
     lab = Path(lab_dir).resolve()
     port = int(port_text)
     prod_port = load_settings(prod_config).api.port
@@ -169,12 +179,14 @@ def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
     r18_target = _r18_overrides(raw, port) if r18 else None
     if r19:
         _r19_overrides(raw)
+    if chat_turns:
+        _chat_turns_overrides(raw)
     lab_config = lab / "config.yaml"
     lab_config.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
     try:
         settings = load_settings(lab_config)
     except ValueError as error:
-        if not (r18 or r19):
+        if not (r18 or r19 or chat_turns):
             raise
         # e.g. r18.enabled with a non-loopback api.host (the settings refuse it).
         # Print where and why only, never the offending input values.
@@ -196,6 +208,8 @@ def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
         problems.extend(_r18_problems(settings, lab, port, prod_port))
     if r19:
         problems.extend(_r19_problems(settings))
+    if chat_turns and not settings.chat_turns.enabled:
+        problems.append("lab chat_turns.enabled is not true")
     registry = lab / settings.adapter_registry.path
     if registry.exists():
         for text in _strings(json.loads(registry.read_text(encoding="utf-8"))):

@@ -443,3 +443,25 @@ def test_the_confirm_click_shows_a_pending_message_before_the_request_and_keeps_
     assert text.index("Approval sent") < text.index('path(intentId, "confirm")')
     assert 'path(intentId, "confirm"), { nonce: challenge.nonce, code: typed }, true)' in text
     assert "options.keepalive = true" in text
+
+
+# ============================================ lab_prepare with --chat-turns
+
+
+def test_chat_turns_flag_switches_only_chat_turns_on_in_the_lab_and_never_writes_production(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, out, err, lab, prod = _run(tmp_path, capsys, "--chat-turns", chat_turns={"enabled": False, "retention_days": 7})
+    assert (code, out, err) == (0, "8000\n", "")
+    assert yaml.safe_load(prod.read_text(encoding="utf-8"))["chat_turns"]["enabled"] is False  # production's own file is only read
+    settings = load_settings(lab / "config.yaml")
+    assert settings.chat_turns.enabled is True and settings.chat_turns.retention_days == 7  # other settings kept
+    assert settings.r18.enabled is False and settings.r19.enabled is False
+
+
+def test_without_the_chat_turns_flag_the_lab_keeps_production_chat_turns_off(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, _err, lab, _ = _run(tmp_path, capsys)
+    assert code == 0 and load_settings(lab / "config.yaml").chat_turns.enabled is False
+
+
+def test_an_unknown_flag_is_still_refused(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, err, _lab, _ = _run(tmp_path, capsys, "--chat-turn")
+    assert code == 2 and "--chat-turns" in err
