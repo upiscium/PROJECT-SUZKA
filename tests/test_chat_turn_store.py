@@ -354,8 +354,8 @@ def test_the_store_is_private_holds_no_text_and_refuses_foreign_files(tmp_path: 
     turns = store(tmp_path)
     assert stat.S_IMODE(turns.path.stat().st_mode) == 0o600
     columns = {row[1] for row in raw(turns).execute("PRAGMA table_info(turns)")}
-    assert columns == {"request_id", "attempt", "request_digest", "state", "cancel_requested", "event_id", "transaction_id", "reason", "created_utc",
-                       "updated_utc", "terminal_utc"}  # ids, digest, state: no message text, no reply
+    assert columns == {"request_id", "attempt", "request_digest", "state", "cancel_requested", "event_id", "transaction_id", "reason", "episode_id",
+                       "experience_id", "created_utc", "updated_utc", "terminal_utc"}  # ids, digest, state: no message text, no reply
     link = tmp_path / "link.sqlite3"
     os.symlink(turns.path, link)
     assert code_of(ChatTurnStore, link) == "STORE_INVALID"
@@ -498,3 +498,44 @@ def test_the_event_log_can_be_read_per_attempt(tmp_path: Path) -> None:
     assert turns.events("req", 1) == [(None, "QUEUED", "ACCEPTED"), ("QUEUED", "RUNNING", "STARTED"), ("RUNNING", "FAILED", "HANDLER_FAILED")]
     assert turns.events("req", 2) == [(None, "QUEUED", "ACCEPTED")]
     assert len(turns.events("req")) == 4
+
+
+EPISODE = "episode-" + "0123abcd-4567-89ab-cdef-0123456789ab"
+EXPERIENCE = "experience-" + "0123abcd-4567-89ab-cdef-0123456789ab"
+
+
+def prepared(turns: ChatTurnStore, name: str = "req") -> str:
+    turns.accept(name, digest(name))
+    turns.start(name, 1, new_id())
+    transaction = new_id()
+    turns.prepare(name, 1, transaction)
+    return transaction
+
+
+def test_a_completed_turn_records_the_ids_of_what_it_committed_once(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    transaction = prepared(turns)
+    done = turns.complete("req", 1, transaction, episode_id=EPISODE, experience_id=EXPERIENCE)
+    assert (done.episode_id, done.experience_id) == (EPISODE, EXPERIENCE)
+    again = turns.complete("req", 1, transaction)  # a repeat, or a repair, changes nothing
+    assert again == done
+    other = prepared(turns, "other")
+    plain = turns.complete("other", 1, other)
+    assert plain.episode_id is None and plain.experience_id is None  # a turn with no episode id is still COMPLETED
+
+
+def test_result_ids_are_only_ids_of_the_right_form_only_on_a_completed_turn_and_never_change(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    transaction = prepared(turns)
+    for bad in ("episode-x", "experience-" + "0" * 36, "episode-" + "g" * 36, "a reply that is text", "episode-" + "0123abcd-4567-89ab-cdef-0123456789ab" + "0"):
+        assert code_of(turns.complete, "req", 1, transaction, episode_id=bad) == "REQUEST_INVALID"
+    assert code_of(turns.complete, "req", 1, transaction, experience_id=EPISODE) == "REQUEST_INVALID"  # an episode id is not an experience id
+    assert turns.get("req").state is TurnState.PREPARED  # type: ignore[union-attr]  # the refusals changed nothing
+    connection = raw(turns)
+    with pytest.raises(sqlite3.DatabaseError):  # only a COMPLETED turn carries them
+        connection.execute(f"UPDATE turns SET episode_id = '{EPISODE}' WHERE request_id = 'req'")
+    turns.complete("req", 1, transaction, episode_id=EPISODE)
+    with pytest.raises(sqlite3.DatabaseError):  # set once
+        connection.execute(f"UPDATE turns SET episode_id = '{EPISODE[:-1]}c' WHERE request_id = 'req'")
+    with pytest.raises(sqlite3.DatabaseError):
+        connection.execute("UPDATE turns SET experience_id = '" + EXPERIENCE + "' WHERE request_id = 'req'")  # terminal is final

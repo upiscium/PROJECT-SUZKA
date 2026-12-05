@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState
+from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState, is_episode_id
 from suzka.runtime.event_journal import EventFailureCategory, EventLifecycle
 
 
@@ -55,6 +55,25 @@ def _transactions(inspection: Any) -> dict[str, tuple[str, str, str]]:
         for transaction in getattr(inspection, attribute, ()):
             out[transaction.transaction_id] = (transaction.event_id, kind, str(getattr(getattr(transaction, "kind", ""), "value", "")))
     return out
+
+
+def _episode_id(inspection: Any, transaction_id: str) -> str | None:
+    """The episode a transaction committed, derived (as the memory participant derives it) from the transaction and the
+    operation digest the Journal recorded for ``memory.episodic``.  None when the Journal does not name it."""
+
+    from suzka.memory.episodic_participant import MEMORY_EPISODIC_PARTICIPANT_ID, episodic_episode_id
+
+    for attribute in ("completed_transactions", "reconciled_transactions"):
+        for transaction in getattr(inspection, attribute, ()):
+            if transaction.transaction_id != transaction_id:
+                continue
+            for requirement in transaction.required_participants:
+                if requirement.participant_id == MEMORY_EPISODIC_PARTICIPANT_ID:
+                    try:
+                        return episodic_episode_id(transaction_id, requirement.participant_id, requirement.operation_digest)
+                    except (TypeError, ValueError):
+                        return None
+    return None
 
 
 def _records(inspection: Any) -> list[Any]:
@@ -132,7 +151,8 @@ def _settle_one(store: ChatTurnStore, inspection: Any, turn: ChatTurn) -> str:
             if turn.cancel_requested:  # committed AND cancel-flagged: the index cannot say COMPLETED, and it must not say FAILED
                 return "conflicted"
             store.prepare(turn.request_id, turn.attempt, transaction_id)
-        store.complete(turn.request_id, turn.attempt, transaction_id)
+        episode_id = _episode_id(inspection, transaction_id)  # the experience id is not derivable here: a start-up completion leaves it out
+        store.complete(turn.request_id, turn.attempt, transaction_id, episode_id=episode_id if is_episode_id(episode_id) else None)
         return "completed"
     if outcome is JournalOutcome.NOT_COMMITTED:
         store.fail(turn.request_id, turn.attempt, _failure_reason(turn, inspection), journal_confirmed=True)  # the Journal said NOT_COMMITTED
