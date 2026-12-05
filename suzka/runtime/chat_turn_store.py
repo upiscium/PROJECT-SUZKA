@@ -45,6 +45,8 @@ MAX_ATTEMPTS: Final = 20  # a request_id that has failed this often is a client 
 _REQUEST_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _UUID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _DIGEST: Final = re.compile(r"[0-9a-f]{64}")
+_EPISODE_ID: Final = re.compile(r"episode-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_EXPERIENCE_ID: Final = re.compile(r"experience-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class TurnState(StrEnum):
@@ -87,6 +89,8 @@ class ChatTurn:
     event_id: str | None
     transaction_id: str | None
     reason: str
+    episode_id: str | None
+    experience_id: str | None
     created_utc: str
     updated_utc: str
     terminal_utc: str | None
@@ -114,6 +118,8 @@ def _statements() -> tuple[str, ...]:
     event_id TEXT UNIQUE CHECK (event_id IS NULL OR (length(event_id) = 36 AND event_id NOT GLOB '*[^0-9a-f-]*')),
     transaction_id TEXT UNIQUE CHECK (transaction_id IS NULL OR (length(transaction_id) = 36 AND transaction_id NOT GLOB '*[^0-9a-f-]*')),
     reason TEXT NOT NULL CHECK (reason IN ({reasons})),
+    episode_id TEXT CHECK (episode_id IS NULL OR (length(episode_id) = 44 AND substr(episode_id, 1, 8) = 'episode-' AND substr(episode_id, 9) NOT GLOB '*[^0-9a-f-]*')),
+    experience_id TEXT CHECK (experience_id IS NULL OR (length(experience_id) = 47 AND substr(experience_id, 1, 11) = 'experience-' AND substr(experience_id, 12) NOT GLOB '*[^0-9a-f-]*')),
     created_utc TEXT NOT NULL,
     updated_utc TEXT NOT NULL,
     terminal_utc TEXT,
@@ -122,7 +128,8 @@ def _statements() -> tuple[str, ...]:
     CHECK (state != 'QUEUED' OR (cancel_requested = 0 AND event_id IS NULL AND transaction_id IS NULL)),
     CHECK (state != 'RUNNING' OR (event_id IS NOT NULL AND transaction_id IS NULL)),
     CHECK (state NOT IN ('PREPARED', 'COMPLETED') OR (event_id IS NOT NULL AND transaction_id IS NOT NULL)),
-    CHECK (state NOT IN ('PREPARED', 'COMPLETED') OR cancel_requested = 0)
+    CHECK (state NOT IN ('PREPARED', 'COMPLETED') OR cancel_requested = 0),
+    CHECK (state = 'COMPLETED' OR (episode_id IS NULL AND experience_id IS NULL))
 ) STRICT""",
         f"""CREATE TABLE turn_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,7 +156,8 @@ WHEN NEW.request_id IS NOT OLD.request_id OR NEW.attempt IS NOT OLD.attempt OR N
 BEGIN SELECT RAISE(ABORT, 'a turn''s identity never changes'); END""",
         """CREATE TRIGGER turns_links_are_set_once BEFORE UPDATE ON turns
 WHEN (OLD.event_id IS NOT NULL AND NEW.event_id IS NOT OLD.event_id) OR (OLD.transaction_id IS NOT NULL AND NEW.transaction_id IS NOT OLD.transaction_id)
-BEGIN SELECT RAISE(ABORT, 'event and transaction ids are set once'); END""",
+    OR (OLD.episode_id IS NOT NULL AND NEW.episode_id IS NOT OLD.episode_id) OR (OLD.experience_id IS NOT NULL AND NEW.experience_id IS NOT OLD.experience_id)
+BEGIN SELECT RAISE(ABORT, 'event, transaction and result ids are set once'); END""",
         f"""CREATE TRIGGER turns_terminal_is_final BEFORE UPDATE ON turns
 WHEN OLD.state IN ({terminal})
 BEGIN SELECT RAISE(ABORT, 'a terminal turn never changes'); END""",
@@ -264,7 +272,7 @@ class ChatTurnStore:
     def _turn(row: sqlite3.Row) -> ChatTurn:
         return ChatTurn(
             row["request_id"], row["attempt"], row["request_digest"], TurnState(row["state"]), bool(row["cancel_requested"]), row["event_id"],
-            row["transaction_id"], row["reason"], row["created_utc"], row["updated_utc"], row["terminal_utc"],
+            row["transaction_id"], row["reason"], row["episode_id"], row["experience_id"], row["created_utc"], row["updated_utc"], row["terminal_utc"],
         )
 
     @staticmethod
@@ -450,11 +458,19 @@ class ChatTurnStore:
 
         return self._locked(work)  # type: ignore[return-value]
 
-    def complete(self, request_id: str, attempt: int, transaction_id: str) -> ChatTurn:
-        """PREPARED -> COMPLETED.  Idempotent for the same transaction (a finalize that runs twice, or a reconcile)."""
+    def complete(self, request_id: str, attempt: int, transaction_id: str, *, episode_id: str | None = None,
+                 experience_id: str | None = None) -> ChatTurn:
+        """PREPARED -> COMPLETED.  Idempotent for the same transaction (a finalize that runs twice, or a reconcile).
+
+        ``episode_id`` / ``experience_id`` are the IDS of what the turn committed (no text: the reply is read from the memory
+        store by that id).  They are recorded with the completion, once; a repeat call returns the row as it is."""
 
         self._check_id(request_id, _REQUEST_ID, "request_id")
         self._check_id(transaction_id, _UUID, "transaction_id")
+        if episode_id is not None:
+            self._check_id(episode_id, _EPISODE_ID, "episode_id")
+        if experience_id is not None:
+            self._check_id(experience_id, _EXPERIENCE_ID, "experience_id")
 
         def work(connection: sqlite3.Connection) -> ChatTurn:
             row = self._latest(connection, request_id, attempt)
@@ -462,7 +478,7 @@ class ChatTurnStore:
                 raise ChatTurnRefusal("TRANSACTION_MISMATCH", "the turn belongs to another transaction")
             if TurnState(row["state"]) is TurnState.COMPLETED:
                 return self._turn(row)
-            return self._move(connection, request_id, TurnState.COMPLETED, "COMPLETED")
+            return self._move(connection, request_id, TurnState.COMPLETED, "COMPLETED", episode_id=episode_id, experience_id=experience_id)
 
         return self._locked(work)  # type: ignore[return-value]
 

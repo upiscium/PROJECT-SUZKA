@@ -268,3 +268,32 @@ def test_settling_a_second_attempt_acts_on_that_attempt_and_leaves_the_failed_fi
     done = store.get("retried")
     assert done is not None and (done.attempt, done.state) == (2, TurnState.COMPLETED)
     assert store.events("retried", 1)[-1] == ("QUEUED", "FAILED", "INTERRUPTED")  # attempt 1 stays as it ended
+
+
+def test_a_turn_completed_at_start_up_gets_its_episode_id_from_the_journals_operation_digest(tmp_path: Path) -> None:
+    from suzka.memory.episodic_participant import MEMORY_EPISODIC_PARTICIPANT_ID, episodic_episode_id
+
+    store = turns(tmp_path)
+    event_id, transaction_id = str(uuid.uuid4()), str(uuid.uuid4())
+    store.accept("restarted", digest("r"))
+    store.start("restarted", 1, event_id)
+    store.prepare("restarted", 1, transaction_id)
+    operation_digest = hashlib.sha256(b"the memory operation").hexdigest()
+    requirement = SimpleNamespace(participant_id=MEMORY_EPISODIC_PARTICIPANT_ID, operation_digest=operation_digest)
+    committed = SimpleNamespace(transaction_id=transaction_id, event_id=event_id, kind=SimpleNamespace(value="event_mutation"), required_participants=(requirement,))
+    inspection = fake_inspection(record(EventLifecycle.COMPLETED, event_id))
+    inspection.completed_transactions = (committed,)
+    report = settle_from_journal(store, inspection)
+    assert report.completed == ("restarted",)
+    done = store.get("restarted")
+    assert done is not None and done.episode_id == episodic_episode_id(transaction_id, MEMORY_EPISODIC_PARTICIPANT_ID, operation_digest)
+
+
+def test_a_turn_completed_at_start_up_without_a_named_episode_is_completed_without_an_id(tmp_path: Path) -> None:
+    value, store = journal(tmp_path / "events.jsonl"), turns(tmp_path)
+    item = event("no-memory", 1)
+    start(value, item)
+    prepared_turn(store, "no-memory", item)
+    commit(value, item)  # the kit's participant is not memory.episodic
+    assert settle_from_journal(store, value.inspect()).completed == ("no-memory",)
+    assert store.get("no-memory").episode_id is None  # type: ignore[union-attr]

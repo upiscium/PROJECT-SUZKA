@@ -49,7 +49,8 @@ class FakeMainLoop:
 
 
 class Rig:
-    def __init__(self, tmp_path: Path, capacity: int = 8, journal_outcome: Callable[[Any], JournalOutcome] | None = None) -> None:
+    def __init__(self, tmp_path: Path, capacity: int = 8, journal_outcome: Callable[[Any], JournalOutcome] | None = None,
+                 public: Callable[[Any], object] | None = None) -> None:
         self.runtime = AgentRuntime(capacity)
         self.failures: list[object] = []
 
@@ -60,7 +61,7 @@ class Rig:
             self.failures.append(event)
 
         self.runtime.configure_durability(  # the real worker thread and Future protocol; the Journal side is a no-op here
-            initial_sequence=0, admission_checkpoint=nothing, started_checkpoint=nothing, preparation_checkpoint=lambda _event, value: value,
+            initial_sequence=0, admission_checkpoint=nothing, started_checkpoint=nothing, preparation_checkpoint=lambda _event, value: value if public is None else public(value),
             internal_commit_checkpoint=nothing, finalization_checkpoint=lambda _event, _evidence: None,
             terminal_completion_checkpoint=lambda _event, _evidence: None, failure_checkpoint=failed,
         )
@@ -373,3 +374,62 @@ def test_a_fail_stopped_runtime_fails_the_turns_that_never_started_and_leaves_th
         assert rig.store.get("unsure").state is TurnState.RUNNING  # type: ignore[union-attr]
     finally:
         rig.close()
+
+
+EPISODE = "episode-" + "0123abcd-4567-89ab-cdef-0123456789ab"
+EXPERIENCE = "experience-" + "0123abcd-4567-89ab-cdef-0123456789ab"
+
+
+def test_a_completed_turn_records_the_ids_of_its_public_result_and_runs_the_hook_once(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, public=lambda _value: SimpleNamespace(episode_id=EPISODE, experience_id=EXPERIENCE, response="the reply"))
+    try:
+        seen: list[tuple[Any, Any]] = []
+        rig.service.submit("hooked", "hi", on_completed=lambda turn, result: seen.append((turn, result)))
+        done = rig.wait_state("hooked", TurnState.COMPLETED)
+        deadline = time.monotonic() + 5
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert (done.episode_id, done.experience_id) == (EPISODE, EXPERIENCE)  # ids only: the reply text is read from memory by id
+        assert len(seen) == 1 and seen[0][0].state is TurnState.COMPLETED and seen[0][1].response == "the reply"
+        assert seen[0][0].episode_id == EPISODE
+        again, started = rig.service.submit("hooked", "hi", on_completed=lambda turn, result: seen.append((turn, result)))
+        assert started is False and again.state is TurnState.COMPLETED and len(seen) == 1  # a resend never re-runs the hook
+    finally:
+        rig.close()
+
+
+def test_a_result_with_ids_of_an_unexpected_form_still_completes_without_them_and_a_failing_hook_changes_nothing(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, public=lambda _value: SimpleNamespace(episode_id="not an id", experience_id=None))
+    try:
+        calls: list[int] = []
+
+        def broken(turn: Any, result: Any) -> None:
+            calls.append(1)
+            raise RuntimeError("the transcript write failed")
+
+        rig.service.submit("odd", "hi", on_completed=broken)
+        done = rig.wait_state("odd", TurnState.COMPLETED)
+        assert done.episode_id is None and done.experience_id is None  # the form check refused the id; the turn is still COMPLETED
+        deadline = time.monotonic() + 5
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert calls == [1] and rig.store.get("odd").state is TurnState.COMPLETED  # type: ignore[union-attr]
+    finally:
+        rig.close()
+
+
+def test_the_hook_does_not_run_for_a_cancelled_or_failed_turn(rig: Rig) -> None:
+    seen: list[int] = []
+    rig.loop.fail_with = RuntimeError("boom")
+    rig.service.submit("bad", "x", on_completed=lambda turn, result: seen.append(1))
+    rig.wait_state("bad", TurnState.FAILED)
+    rig.loop.fail_with = None
+    rig.loop.entered.clear()
+    rig.loop.release.clear()
+    rig.service.submit("cut", "y", on_completed=lambda turn, result: seen.append(2))
+    assert rig.loop.entered.wait(10)
+    rig.service.cancel("cut")
+    rig.loop.release.set()
+    rig.wait_state("cut", TurnState.CANCELLED)
+    time.sleep(0.1)
+    assert seen == []

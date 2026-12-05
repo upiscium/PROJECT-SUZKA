@@ -75,10 +75,15 @@ class ChatTurnService:
     # ------------------------------------------------------------------ the client's three actions
 
     def submit(self, request_id: str, message: str, selectors: ChatContextSelectors | None = None, *,
-               scope: Mapping[str, str | None] | None = None) -> tuple[ChatTurn, bool]:
+               scope: Mapping[str, str | None] | None = None,
+               on_completed: Callable[[ChatTurn, Any], None] | None = None) -> tuple[ChatTurn, bool]:
         """Accept the turn and start it.  Returns ``(turn, started)``: ``started`` is False for a resend that found the turn
         already known (live, COMPLETED or CANCELLED).  A runtime that cannot take the event (queue full, stopping, durability)
         fails the attempt as ADMISSION_REFUSED (a resend then starts the next attempt) and re-raises for the caller to map.
+        ``on_completed(turn, public_result)`` runs once, on the runtime's worker thread, right after the turn is recorded
+        COMPLETED in THIS process (the transcript write and the R16 hook of the synchronous route belong here).  It never
+        runs for a turn that was completed by a later start-up pass, and a failure in it is logged, never raised.
+
         (Between ``accept`` and ``runtime.submit`` the turn is QUEUED with no handler yet: a concurrent resend sees ``started``
         False for a turn whose submit may still be refused, and a crash there is closed by the start-up pass.)"""
 
@@ -95,7 +100,7 @@ class ChatTurnService:
             except Exception:  # noqa: BLE001 - a store problem must not hide the runtime's refusal
                 LOGGER.warning("chat turn %s: the refusal could not be recorded", request_id)
             raise
-        future.add_done_callback(lambda done: self._settle(request_id, turn.attempt, done))
+        future.add_done_callback(lambda done: self._settle(request_id, turn.attempt, done, on_completed))
         return turn, True
 
     def status(self, request_id: str) -> ChatTurn | None:
@@ -154,19 +159,19 @@ class ChatTurnService:
     def _transaction_id(event: AgentEvent, result: Any) -> str:
         return TransactionCoordinator.derive_transaction_id(event, result.transaction_kind)
 
-    def _settle(self, request_id: str, attempt: int, future: Any) -> None:
+    def _settle(self, request_id: str, attempt: int, future: Any, on_completed: Callable[[ChatTurn, Any], None] | None = None) -> None:
         """The runtime's done-callback.  Never raises: a failure here is logged by code and left for the start-up pass."""
 
         try:
-            self._record(request_id, attempt, future)
+            self._record(request_id, attempt, future, on_completed)
         except Exception as error:  # noqa: BLE001 - a callback must not raise; the start-up settle repairs what this could not
             LOGGER.warning("chat turn %s not settled (%s); the start-up pass will", request_id, type(error).__name__)
 
-    def _record(self, request_id: str, attempt: int, future: Any) -> None:
+    def _record(self, request_id: str, attempt: int, future: Any, on_completed: Callable[[ChatTurn, Any], None] | None) -> None:
         if not future.done():  # a done-callback only gets finished futures; never block the worker on one that is not
             return
         try:
-            future.result()
+            outcome = future.result()
         except AgentRuntimeExecutionError as error:  # the handler failed before the internal commit
             if isinstance(error.__cause__, TurnCancelled):
                 self.store.settle_cancelled(request_id, attempt)
@@ -186,7 +191,19 @@ class ChatTurnService:
         turn = self.store.get(request_id)
         if turn is None or turn.attempt != attempt or turn.state is not TurnState.PREPARED or turn.transaction_id is None:
             return
-        self.store.complete(request_id, attempt, turn.transaction_id)
+        public = getattr(outcome, "value", None)
+        episode_id, experience_id = getattr(public, "episode_id", None), getattr(public, "experience_id", None)
+        try:  # the ids of what the turn committed (never text); an id of an unexpected form is left out, not trusted
+            done = self.store.complete(request_id, attempt, turn.transaction_id, episode_id=episode_id, experience_id=experience_id)
+        except ChatTurnRefusal as refusal:
+            if refusal.code != "REQUEST_INVALID":
+                raise
+            done = self.store.complete(request_id, attempt, turn.transaction_id)
+        if on_completed is not None:
+            try:
+                on_completed(done, public)
+            except Exception as error:  # noqa: BLE001 - a hook never fails the turn or the runtime
+                LOGGER.warning("chat turn %s: the completion hook failed (%s)", request_id, type(error).__name__)
 
     def _fail_after_handler_error(self, request_id: str, attempt: int) -> None:
         turn = self.store.get(request_id)
