@@ -17,9 +17,14 @@ What the store guarantees, enforced by SQLite triggers and constraints (not by t
   PREPARED is ``TOO_LATE`` (decided in one transaction, so the two cannot both succeed);
 * the state log is append-only while a turn is live.
 
-A turn that was QUEUED or RUNNING when the process ended cannot be resumed (its handler died with the process):
-``settle_interrupted`` closes it as FAILED(INTERRUPTED) at start-up.  PREPARED turns are the transaction
-participant's to settle (``ChatTurnParticipant``, 23a-2)."""
+A turn that was QUEUED or RUNNING when the process ended cannot be resumed (its handler died with the process); the start-up
+pass is ``chat_turn_recovery.settle_from_journal``, which reads the Journal and is the ONLY way a turn is settled after a crash.
+The store itself never fails a turn it has no evidence about: a PREPARED turn (handed to the transaction coordinator) fails
+only with ``journal_confirmed=True``.
+
+Every actor names the ATTEMPT it belongs to; an actor of an earlier attempt is ``STALE_ATTEMPT`` and moves nothing.
+The invariant the callers keep: ``prepare`` precedes the coordinator's own preparation, so a RUNNING turn has never been
+committed and a PREPARED one may have been."""
 
 from __future__ import annotations
 
@@ -102,7 +107,7 @@ def _statements() -> tuple[str, ...]:
     return (
         f"""CREATE TABLE turns (
     request_id TEXT NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128 AND request_id NOT GLOB '*[^A-Za-z0-9._:-]*'),
-    attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 1000),
+    attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND {MAX_ATTEMPTS}),
     request_digest TEXT NOT NULL CHECK (length(request_digest) = 64 AND request_digest NOT GLOB '*[^0-9a-f]*'),
     state TEXT NOT NULL CHECK (state IN ({states})),
     cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
@@ -157,6 +162,9 @@ BEGIN SELECT RAISE(ABORT, 'a requested cancel is never withdrawn'); END""",
         """CREATE TRIGGER turns_prepare_needs_no_pending_cancel BEFORE UPDATE ON turns
 WHEN NEW.state = 'PREPARED' AND (NEW.cancel_requested = 1 OR OLD.cancel_requested = 1)
 BEGIN SELECT RAISE(ABORT, 'a cancelled turn cannot be prepared'); END""",
+        """CREATE TRIGGER turns_first_attempt_is_the_first BEFORE INSERT ON turns
+WHEN NEW.attempt = 1 AND EXISTS (SELECT 1 FROM turns WHERE request_id = NEW.request_id)
+BEGIN SELECT RAISE(ABORT, 'a request already has attempts'); END""",
         """CREATE TRIGGER turns_next_attempt_only_after_a_failure BEFORE INSERT ON turns
 WHEN NEW.attempt > 1 AND NOT EXISTS (
     SELECT 1 FROM turns WHERE request_id = NEW.request_id AND attempt = NEW.attempt - 1 AND state = 'FAILED' AND request_digest = NEW.request_digest)
@@ -283,6 +291,17 @@ class ChatTurnStore:
             raise ChatTurnRefusal("NOT_FOUND", "no such turn")
         return row
 
+    def _latest(self, connection: sqlite3.Connection, request_id: str, attempt: int) -> sqlite3.Row:
+        """The live row of ``request_id``, for an actor that names the ATTEMPT it belongs to.  An actor of an earlier attempt (a
+        late callback, a stale handler) is ``STALE_ATTEMPT``: it must never move the attempt that replaced its own."""
+
+        if type(attempt) is not int or attempt < 1:
+            raise ChatTurnRefusal("REQUEST_INVALID", "attempt form")
+        row = self._row(connection, request_id)
+        if row["attempt"] != attempt:
+            raise ChatTurnRefusal("STALE_ATTEMPT", f"attempt {attempt} was replaced by attempt {row['attempt']}")
+        return row
+
     def _move(self, connection: sqlite3.Connection, request_id: str, new: TurnState, reason: str, **fields: object) -> ChatTurn:
         """One state change and its log line, in the caller's transaction.  Illegal moves are refused by the triggers."""
 
@@ -351,7 +370,7 @@ class ChatTurnStore:
             row = connection.execute("SELECT * FROM turns WHERE request_id = ? ORDER BY attempt DESC LIMIT 1", (request_id,)).fetchone()
         return None if row is None else self._turn(row)
 
-    def start(self, request_id: str, event_id: str) -> ChatTurn:
+    def start(self, request_id: str, attempt: int, event_id: str) -> ChatTurn:
         """QUEUED -> RUNNING, binding the runtime event.  A turn cancelled while it waited is not QUEUED any more:
         ``ILLEGAL_TRANSITION`` (the handler then leaves without calling the model)."""
 
@@ -359,7 +378,7 @@ class ChatTurnStore:
         self._check_id(request_id, _REQUEST_ID, "request_id")
 
         def work(connection: sqlite3.Connection) -> ChatTurn:
-            row = self._row(connection, request_id)
+            row = self._latest(connection, request_id, attempt)
             if TurnState(row["state"]) is TurnState.RUNNING and row["event_id"] == event_id:
                 return self._turn(row)  # the same start again: nothing to write
             return self._move(connection, request_id, TurnState.RUNNING, "STARTED", event_id=event_id)
@@ -392,19 +411,20 @@ class ChatTurnStore:
 
         return self._locked(work)  # type: ignore[return-value]
 
-    def cancel_pending(self, request_id: str) -> bool:
-        """Whether the handler should stop at this checkpoint (a cancel was requested, or the turn is already CANCELLED)."""
+    def cancel_pending(self, request_id: str, attempt: int) -> bool:
+        """Whether the handler of this ATTEMPT should stop at its checkpoint: a cancel was requested, the turn is CANCELLED, or
+        the attempt was replaced / is unknown (a stale handler stops too)."""
 
         turn = self.get(request_id)
-        return turn is None or turn.cancel_requested or turn.state is TurnState.CANCELLED
+        return turn is None or turn.attempt != attempt or turn.cancel_requested or turn.state is TurnState.CANCELLED
 
-    def settle_cancelled(self, request_id: str) -> ChatTurn:
+    def settle_cancelled(self, request_id: str, attempt: int) -> ChatTurn:
         """RUNNING (cancel requested) -> CANCELLED, from the handler's checkpoint."""
 
         self._check_id(request_id, _REQUEST_ID, "request_id")
 
         def work(connection: sqlite3.Connection) -> ChatTurn:
-            row = self._row(connection, request_id)
+            row = self._latest(connection, request_id, attempt)
             if TurnState(row["state"]) is TurnState.CANCELLED:
                 return self._turn(row)
             if not row["cancel_requested"]:
@@ -413,7 +433,7 @@ class ChatTurnStore:
 
         return self._locked(work)  # type: ignore[return-value]
 
-    def prepare(self, request_id: str, transaction_id: str) -> ChatTurn:
+    def prepare(self, request_id: str, attempt: int, transaction_id: str) -> ChatTurn:
         """RUNNING -> PREPARED, binding the transaction.  Refused (``CANCEL_REQUESTED``) if a cancel got there first; after
         this point a cancel is ``TOO_LATE``.  Idempotent for the same transaction."""
 
@@ -421,7 +441,7 @@ class ChatTurnStore:
         self._check_id(transaction_id, _UUID, "transaction_id")
 
         def work(connection: sqlite3.Connection) -> ChatTurn:
-            row = self._row(connection, request_id)
+            row = self._latest(connection, request_id, attempt)
             if TurnState(row["state"]) is TurnState.PREPARED and row["transaction_id"] == transaction_id:
                 return self._turn(row)
             if row["cancel_requested"]:
@@ -430,14 +450,14 @@ class ChatTurnStore:
 
         return self._locked(work)  # type: ignore[return-value]
 
-    def complete(self, request_id: str, transaction_id: str) -> ChatTurn:
+    def complete(self, request_id: str, attempt: int, transaction_id: str) -> ChatTurn:
         """PREPARED -> COMPLETED.  Idempotent for the same transaction (a finalize that runs twice, or a reconcile)."""
 
         self._check_id(request_id, _REQUEST_ID, "request_id")
         self._check_id(transaction_id, _UUID, "transaction_id")
 
         def work(connection: sqlite3.Connection) -> ChatTurn:
-            row = self._row(connection, request_id)
+            row = self._latest(connection, request_id, attempt)
             if row["transaction_id"] != transaction_id:
                 raise ChatTurnRefusal("TRANSACTION_MISMATCH", "the turn belongs to another transaction")
             if TurnState(row["state"]) is TurnState.COMPLETED:
@@ -446,46 +466,44 @@ class ChatTurnStore:
 
         return self._locked(work)  # type: ignore[return-value]
 
-    def fail(self, request_id: str, reason: str) -> ChatTurn:
-        """Any live turn -> FAILED.  A turn that is already FAILED is returned as it is; COMPLETED / CANCELLED stay (a
-        terminal turn is never rewritten), which is ``ILLEGAL_TRANSITION``."""
+    def fail(self, request_id: str, attempt: int, reason: str, *, journal_confirmed: bool = False) -> ChatTurn:
+        """Any live turn -> FAILED.  FAILED means "never committed": a resend may then start the next attempt, so the store
+        only fails what cannot have committed.  A QUEUED turn never ran and a RUNNING one has handed nothing to the
+        coordinator yet, so both may fail on the caller's word.  A PREPARED turn HAS been handed over: it fails only with
+        ``journal_confirmed=True`` (the caller read the Journal and it says NOT_COMMITTED), else ``EVIDENCE_REQUIRED``.
+        A turn already FAILED is returned as it is; COMPLETED / CANCELLED is ``ILLEGAL_TRANSITION``."""
 
         self._check_id(request_id, _REQUEST_ID, "request_id")
         if reason not in FAIL_REASONS:
             raise ChatTurnRefusal("REQUEST_INVALID", "unknown failure reason")
 
         def work(connection: sqlite3.Connection) -> ChatTurn:
-            row = self._row(connection, request_id)
-            if TurnState(row["state"]) is TurnState.FAILED:
+            row = self._latest(connection, request_id, attempt)
+            state = TurnState(row["state"])
+            if state is TurnState.FAILED:
                 return self._turn(row)
+            if state is TurnState.PREPARED and not journal_confirmed:
+                raise ChatTurnRefusal("EVIDENCE_REQUIRED", "a prepared turn fails only on the Journal's word")
             return self._move(connection, request_id, TurnState.FAILED, reason)
 
         return self._locked(work)  # type: ignore[return-value]
 
-    # ------------------------------------------------------------------ start-up and retention
-
-    def settle_interrupted(self) -> list[ChatTurn]:
-        """At start-up: every QUEUED or RUNNING turn belonged to a handler that died with the previous process; close it as
-        FAILED(INTERRUPTED).  PREPARED turns are left to the transaction participant's reconcile.
-
-        START-UP ONLY, before the runtime accepts anything: the store has no owner or epoch, so a late call (or a second
-        process on the same file) would fail another live process's turns."""
-
-        def work(connection: sqlite3.Connection) -> list[ChatTurn]:
-            rows = connection.execute("SELECT request_id FROM turns WHERE state IN ('QUEUED', 'RUNNING') ORDER BY created_utc, request_id").fetchall()
-            return [self._move(connection, row["request_id"], TurnState.FAILED, "INTERRUPTED") for row in rows]
-
-        return self._locked(work)  # type: ignore[return-value]
+    # ------------------------------------------------------------------ retention and reading
 
     def unfinished(self) -> list[ChatTurn]:
         with self._connect() as connection:
             rows = connection.execute("SELECT * FROM turns WHERE state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') ORDER BY created_utc, request_id").fetchall()
         return [self._turn(row) for row in rows]
 
-    def events(self, request_id: str) -> list[tuple[str | None, str, str]]:
+    def events(self, request_id: str, attempt: int | None = None) -> list[tuple[str | None, str, str]]:
+        """The state log of a request (every attempt, in order) or of one ``attempt``."""
+
         self._check_id(request_id, _REQUEST_ID, "request_id")
         with self._connect() as connection:
-            rows = connection.execute("SELECT from_state, to_state, reason FROM turn_events WHERE request_id = ? ORDER BY seq", (request_id,)).fetchall()
+            rows = connection.execute(
+                "SELECT from_state, to_state, reason FROM turn_events WHERE request_id = ?" + ("" if attempt is None else " AND attempt = ?") + " ORDER BY seq",
+                (request_id,) if attempt is None else (request_id, attempt),
+            ).fetchall()
         return [(row["from_state"], row["to_state"], row["reason"]) for row in rows]
 
     def purge_terminal_before(self, cutoff: datetime) -> int:
