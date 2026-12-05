@@ -85,8 +85,9 @@ class ChatTurnService:
         """Accept the turn and start it.  Returns ``(turn, started)``: ``started`` is False for a resend that found the turn
         already known (live, COMPLETED or CANCELLED).  A runtime that cannot take the event (queue full, stopping, durability)
         fails the attempt as ADMISSION_REFUSED (a resend then starts the next attempt) and re-raises for the caller to map.
-        ``on_completed(turn, public_result)`` runs once, on the runtime's worker thread, right after the turn is recorded
-        COMPLETED in THIS process (the transcript write and the R16 hook of the synchronous route belong here).  It must
+        ``on_completed(turn, outcome)`` runs once, on the runtime's worker thread, right after the turn is recorded
+        COMPLETED in THIS process (the transcript write and the R16 hook of the synchronous route belong here; ``outcome.value`` is the public
+        result, ``outcome.event`` the admitted event).  It must
         not block on another runtime future (it runs on the worker that would have to serve it).  It never
         runs for a turn that was completed by a later start-up pass, and a failure in it is logged, never raised.
 
@@ -215,7 +216,7 @@ class ChatTurnService:
         turn = self.store.get(request_id)
         if turn is None or turn.attempt != attempt or turn.state is not TurnState.PREPARED or turn.transaction_id is None:
             return
-        public = getattr(outcome, "value", None)
+        public = getattr(outcome, "value", None)  # the ``AgentEventOutcome``'s value: the public ChatResult
         episode_id, experience_id = getattr(public, "episode_id", None), getattr(public, "experience_id", None)
         # The ids of what the turn committed (never text).  Each is checked here; one of an unexpected form is left out and
         # logged, so it can neither block the completion nor take a valid sibling down with it.
@@ -228,7 +229,7 @@ class ChatTurnService:
         done = self.store.complete(request_id, attempt, turn.transaction_id, episode_id=episode_id, experience_id=experience_id)
         if on_completed is not None:
             try:
-                on_completed(done, public)
+                on_completed(done, outcome)  # the AgentEventOutcome: ``.event`` and ``.value`` (the public result)
             except Exception as error:  # noqa: BLE001 - a hook never fails the turn or the runtime
                 LOGGER.warning("chat turn %s: the completion hook failed (%s)", request_id, type(error).__name__)
 

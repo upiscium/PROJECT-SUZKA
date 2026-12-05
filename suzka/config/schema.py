@@ -601,6 +601,18 @@ class ChatLogSettings(StrictBaseModel):
     path: Path = Path(".suzka/private/chat_log/chat_log.sqlite3")
 
 
+class ChatTurnSettings(StrictBaseModel):
+    """Durable asynchronous chat turns (R23, #546): ``POST /api/chat/turns`` and friends.
+
+    OFF by default: the synchronous ``POST /api/chat`` is unchanged either way.  The index holds ids, states and digests
+    only (no message or reply text); a turn's reply is read from the memory store by the committed episode id."""
+
+    enabled: StrictBool = False
+    path: Path = Path(".suzka/private/chat_turns/chat_turns.sqlite3")
+    # How long a FINISHED turn stays addressable by its request_id (it is also the window in which a resend is recognised).
+    retention_days: StrictInt = Field(default=30, ge=1, le=3650)
+
+
 class StateWALSettings(StrictBaseModel):
     directory: Path = Path(".suzka/private/state_wal")
 
@@ -781,6 +793,7 @@ class Settings(StrictBaseModel):
     )
     state_wal: StateWALSettings = Field(default_factory=StateWALSettings)
     chat_log: ChatLogSettings = Field(default_factory=ChatLogSettings)
+    chat_turns: ChatTurnSettings = Field(default_factory=ChatTurnSettings)
     conversation_trace: ConversationTraceSettings = Field(
         default_factory=ConversationTraceSettings
     )

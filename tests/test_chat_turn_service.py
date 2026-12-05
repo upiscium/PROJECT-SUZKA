@@ -391,7 +391,8 @@ def test_a_completed_turn_records_the_ids_of_its_public_result_and_runs_the_hook
         while not seen and time.monotonic() < deadline:
             time.sleep(0.005)
         assert (done.episode_id, done.experience_id) == (EPISODE, EXPERIENCE)  # ids only: the reply text is read from memory by id
-        assert len(seen) == 1 and seen[0][0].state is TurnState.COMPLETED and seen[0][1].response == "the reply"
+        assert len(seen) == 1 and seen[0][0].state is TurnState.COMPLETED and seen[0][1].value.response == "the reply"
+        assert seen[0][1].event.event_id == done.event_id  # the hook gets the admitted event too (the R16 driver needs it)
         assert seen[0][0].episode_id == EPISODE
         again, started = rig.service.submit("hooked", "hi", on_completed=lambda turn, result: seen.append((turn, result)))
         assert started is False and again.state is TurnState.COMPLETED and len(seen) == 1  # a resend never re-runs the hook
