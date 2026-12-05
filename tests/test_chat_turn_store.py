@@ -244,22 +244,74 @@ def test_start_up_closes_queued_and_running_turns_and_leaves_prepared_ones(tmp_p
     assert turns.settle_interrupted() == []  # nothing left to settle
 
 
-def test_a_resend_after_an_interruption_is_the_same_failed_turn_not_a_new_run(tmp_path: Path) -> None:
+def test_a_resend_after_a_failed_attempt_starts_the_next_attempt_and_other_endings_are_final(tmp_path: Path) -> None:
     turns = store(tmp_path)
-    turns.accept("req", digest("a"))
+    first, created = turns.accept("req", digest("a"))
+    assert (first.attempt, created) == (1, True)
     turns.start("req", new_id())
     turns.settle_interrupted()
-    again, created = turns.accept("req", digest("a"))
-    assert created is False and again.state is TurnState.FAILED and again.reason == "INTERRUPTED"
-    # the client retries under a NEW request id: that is a new turn (the resend policy is the caller's, 23b)
-    fresh, fresh_created = turns.accept("req-retry", digest("a"))
-    assert fresh_created is True and fresh.state is TurnState.QUEUED
+    assert turns.get("req").state is TurnState.FAILED  # type: ignore[union-attr]
+    second, created_again = turns.accept("req", digest("a"))  # the client resends: a new attempt, never a rewrite of the failed one
+    assert (second.attempt, created_again, second.state) == (2, True, TurnState.QUEUED)
+    same, created_same = turns.accept("req", digest("a"))
+    assert created_same is False and same == second  # a resend while attempt 2 is live is the same turn
+    assert code_of(turns.accept, "req", digest("other")) == "IDEMPOTENCY_CONFLICT"
+    turns.start("req", new_id())
+    transaction = new_id()
+    turns.prepare("req", transaction)
+    done = turns.complete("req", transaction)
+    again, created_final = turns.accept("req", digest("a"))
+    assert created_final is False and again == done and again.attempt == 2  # COMPLETED is final: the resend gets the result back
+    turns.accept("gone", digest("g"))
+    turns.request_cancel("gone")
+    gone, created_gone = turns.accept("gone", digest("g"))
+    assert created_gone is False and gone.state is TurnState.CANCELLED  # a cancelled request_id is not re-run: the client uses a new one
+    # the log keeps every attempt
+    assert turns.events("req")[0] == (None, "QUEUED", "ACCEPTED") and turns.events("req").count((None, "QUEUED", "ACCEPTED")) == 2
+
+
+def test_attempts_are_capped_and_cannot_be_forged_in_sql(tmp_path: Path) -> None:
+    from suzka.runtime.chat_turn_store import MAX_ATTEMPTS
+
+    turns = store(tmp_path)
+    for index in range(MAX_ATTEMPTS):
+        turn, created = turns.accept("flaky", digest("f"))
+        assert created is True and turn.attempt == index + 1
+        turns.fail("flaky", "HANDLER_FAILED")
+    assert code_of(turns.accept, "flaky", digest("f")) == "TOO_MANY_ATTEMPTS"
+    connection = raw(turns)
+    now = "2026-12-05T12:00:00.000000Z"
+    insert = "INSERT INTO turns (request_id, attempt, request_digest, state, cancel_requested, reason, created_utc, updated_utc) VALUES "
+    turns.accept("live", digest("l"))
+    with pytest.raises(sqlite3.DatabaseError):  # attempt 2 while attempt 1 is still live
+        connection.execute(insert + f"('live', 2, '{digest('l')}', 'QUEUED', 0, 'ACCEPTED', '{now}', '{now}')")
+    turns.fail("live", "HANDLER_FAILED")
+    with pytest.raises(sqlite3.DatabaseError):  # a different request digest under the same id
+        connection.execute(insert + f"('live', 2, '{digest('x')}', 'QUEUED', 0, 'ACCEPTED', '{now}', '{now}')")
+    with pytest.raises(sqlite3.DatabaseError):  # a gap in the attempts
+        connection.execute(insert + f"('live', 3, '{digest('l')}', 'QUEUED', 0, 'ACCEPTED', '{now}', '{now}')")
+    with pytest.raises(sqlite3.DatabaseError):  # a duplicate attempt number
+        connection.execute(insert + f"('live', 1, '{digest('l')}', 'QUEUED', 0, 'ACCEPTED', '{now}', '{now}')")
+    with pytest.raises(sqlite3.DatabaseError):
+        connection.execute("UPDATE turns SET attempt = 9 WHERE request_id = 'live'")
+
+
+def test_an_event_or_transaction_is_never_reused_across_attempts(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("req", digest("a"))
+    event = new_id()
+    turns.start("req", event)
+    turns.fail("req", "HANDLER_FAILED")
+    turns.accept("req", digest("a"))
+    assert code_of(turns.start, "req", event) == "LINK_CONFLICT"  # one runtime event carried one attempt
 
 
 def test_retention_deletes_only_old_terminal_turns(tmp_path: Path) -> None:
     clock = Clock()
     turns = store(tmp_path, clock)
     turns.accept("old-failed", digest("1"))
+    turns.fail("old-failed", "HANDLER_FAILED")
+    turns.accept("old-failed", digest("1"))  # a second attempt: purged together with the first
     turns.fail("old-failed", "HANDLER_FAILED")
     turns.accept("live", digest("2"))
     clock.now += timedelta(days=31)
@@ -275,7 +327,7 @@ def test_the_store_is_private_holds_no_text_and_refuses_foreign_files(tmp_path: 
     turns = store(tmp_path)
     assert stat.S_IMODE(turns.path.stat().st_mode) == 0o600
     columns = {row[1] for row in raw(turns).execute("PRAGMA table_info(turns)")}
-    assert columns == {"request_id", "request_digest", "state", "cancel_requested", "event_id", "transaction_id", "reason", "created_utc",
+    assert columns == {"request_id", "attempt", "request_digest", "state", "cancel_requested", "event_id", "transaction_id", "reason", "created_utc",
                        "updated_utc", "terminal_utc"}  # ids, digest, state: no message text, no reply
     link = tmp_path / "link.sqlite3"
     os.symlink(turns.path, link)
