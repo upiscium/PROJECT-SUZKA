@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
+from collections import OrderedDict
 from typing import Any, cast
 
 import asyncio
@@ -218,6 +219,7 @@ def _start_chat_turns(app: FastAPI, app_settings: Settings) -> None:
     server: the synchronous ``POST /api/chat`` does not depend on it."""
 
     app.state.chat_turn_service = None
+    app.state.chat_turn_tickets = OrderedDict()  # created here, not lazily: the worker and the request threads share it
     settings = app_settings.chat_turns
     if not settings.enabled:
         return
@@ -231,17 +233,31 @@ def _start_chat_turns(app: FastAPI, app_settings: Settings) -> None:
         from suzka.runtime.chat_turn_store import ChatTurnStore
 
         journal = app.state.event_journal
+        cache: dict[str, Any] = {"at": 0.0, "value": None}
+
+        def inspected() -> Any:
+            """``journal.inspect()`` reads and verifies the whole Journal: one result serves the two repair callables for a
+            couple of seconds (a stale answer only delays a repair by one poll)."""
+
+            import time
+
+            now = time.monotonic()
+            if cache["value"] is None or now - cache["at"] > 2.0:
+                cache["value"], cache["at"] = journal.inspect(), now
+            return cache["value"]
+
         store = ChatTurnStore(settings.path)
         purged = store.purge_terminal_before(datetime.now(UTC) - timedelta(days=settings.retention_days))
         report = settle_from_journal(store, journal.inspect())
 
         def outcome_of(turn: Any) -> Any:
-            return journal_outcome(journal.inspect(), event_id=turn.event_id, transaction_id=turn.transaction_id)
+            return journal_outcome(inspected(), event_id=turn.event_id, transaction_id=turn.transaction_id)
 
         def episode_id_of(turn: Any) -> str | None:
             if turn.transaction_id is None:
                 return None
-            for transaction in (*journal.inspect().completed_transactions, *journal.inspect().reconciled_transactions):
+            view = inspected()
+            for transaction in (*view.completed_transactions, *view.reconciled_transactions):
                 if transaction.transaction_id == turn.transaction_id:
                     for requirement in transaction.required_participants:
                         if requirement.participant_id == MEMORY_EPISODIC_PARTICIPANT_ID:
@@ -1567,6 +1583,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.agent_runtime.shutdown()
             app.state.event_journal.close()
             raise
+        # R23: a service left by an earlier cycle belongs to a runtime and a Journal that are gone; start from none (the routes
+        # answer 404) and let ``_start_chat_turns`` build one only where the runtime really starts.
+        app.state.chat_turn_service = None
         if (
             not app.state.external_reconciliation_required
             and app.state.startup_retention_admission_available
@@ -1646,6 +1665,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if getattr(app.state, "r16_driver", None) is not None:
                 app.state.r16_driver.stop()
             app.state.emotion_timer.stop()
+            app.state.chat_turn_service = None  # R23: its runtime and Journal are about to close
             app.state.agent_runtime.shutdown()
             app.state.event_journal.close()
             if getattr(app.state, "subject_history_store", None) is not None:

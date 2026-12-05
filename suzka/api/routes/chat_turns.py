@@ -14,10 +14,12 @@ import asyncio
 from collections import OrderedDict
 import json
 import logging
+import threading
 import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from suzka.api.dependencies import open_chat_log
@@ -40,6 +42,7 @@ SSE_POLL_SECONDS = 0.25
 SSE_KEEPALIVE_SECONDS = 15.0
 SSE_MAX_SECONDS = 600.0
 MAX_REMEMBERED_TICKETS = 256
+_TICKETS_LOCK = threading.Lock()
 
 
 def _service(http: Request) -> ChatTurnService:
@@ -64,11 +67,16 @@ def _refusal_to_http(refusal: ChatTurnRefusal) -> HTTPException:
 
 
 def _tickets(http: Request) -> OrderedDict[str, Any]:
+    """The command tickets of turns completed in THIS process (bounded; created at start-up, or here under a lock)."""
+
     tickets = getattr(http.app.state, "chat_turn_tickets", None)
     if tickets is None:
-        tickets = OrderedDict()
-        http.app.state.chat_turn_tickets = tickets
-    return tickets
+        with _TICKETS_LOCK:
+            tickets = getattr(http.app.state, "chat_turn_tickets", None)
+            if tickets is None:
+                tickets = OrderedDict()
+                http.app.state.chat_turn_tickets = tickets
+    return tickets  # type: ignore[no-any-return]
 
 
 def _read_result(http: Request, turn: ChatTurn) -> tuple[ChatTurnResultSchema | None, bool]:
@@ -117,9 +125,10 @@ def _completion_hook(http: Request, request_id: str, message: str, chat_session_
             ticket = driver.notify_chat_terminal(outcome, message)
             if ticket is not None:
                 tickets = _tickets(http)
-                tickets[request_id] = ticket
-                while len(tickets) > MAX_REMEMBERED_TICKETS:
-                    tickets.popitem(last=False)
+                with _TICKETS_LOCK:
+                    tickets[request_id] = ticket
+                    while len(tickets) > MAX_REMEMBERED_TICKETS:
+                        tickets.popitem(last=False)
 
     return hook
 
@@ -146,7 +155,9 @@ def submit_turn(request: ChatTurnRequest, http: Request, response: Response) -> 
         raise _refusal_to_http(refusal) from None
     except (AgentRuntimeAdmissionBlocked, AgentRuntimeQueueFull, AgentRuntimeStopped):
         raise HTTPException(status_code=503, detail="Agent runtime is temporarily unavailable") from None
-    except AgentRuntimeDurabilityError:
+    except AgentRuntimeDurabilityError as error:
+        if error.outcome_indeterminate:  # as the synchronous route: the event may have been admitted, so do not invite a blind resend
+            raise HTTPException(status_code=500, detail="Agent mutation durability is indeterminate") from None
         raise HTTPException(status_code=503, detail="Agent runtime durability is temporarily unavailable") from None
     if not started:
         response.status_code = 200  # a resend: the turn it already is
@@ -195,7 +206,9 @@ async def turn_events(request_id: str, http: Request) -> StreamingResponse:
         quiet_since = started
         while True:
             try:
-                turn = service.status(request_id)
+                # The reads (SQLite, and for a stranded PREPARED turn the Journal check) run in the application's threadpool, as
+                # every synchronous route does: they must never block the event loop that serves every other request.
+                turn = await run_in_threadpool(service.status, request_id)
             except Exception:  # noqa: BLE001 - the stream ends cleanly; the client can read the state with GET
                 yield _sse("error", {"request_id": request_id, "detail": "the turn could not be read"})
                 return
@@ -206,7 +219,12 @@ async def turn_events(request_id: str, http: Request) -> StreamingResponse:
             if key != last:
                 last = key
                 quiet_since = time.monotonic()
-                yield _sse("turn", _response(http, turn).model_dump(mode="json"))
+                try:
+                    body = await run_in_threadpool(_response, http, turn)
+                except Exception:  # noqa: BLE001 - the stream ends cleanly; the client can read the state with GET
+                    yield _sse("error", {"request_id": request_id, "detail": "the turn could not be read"})
+                    return
+                yield _sse("turn", body.model_dump(mode="json"))
             if turn.state in TERMINAL:
                 return
             if await http.is_disconnected():

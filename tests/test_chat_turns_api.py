@@ -43,6 +43,7 @@ class BlockingProvider(ThinkingProvider):
     """A model that waits (so a turn can be cancelled while it runs)."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.entered = threading.Event()
         self.release = threading.Event()
 
@@ -121,6 +122,23 @@ def test_a_cancel_after_the_turn_committed_is_a_conflict(tmp_path: Path) -> None
         assert client.get("/api/chat/turns/nothing").status_code == 404
 
 
+def test_the_event_stream_shows_the_turn_moving_forward_to_its_end(tmp_path: Path) -> None:
+    provider = BlockingProvider()
+    with _client(tmp_path, settings=enabled(tmp_path), provider=provider) as client:
+        post(client, "walk")
+        assert provider.entered.wait(20)
+        threading.Timer(0.8, provider.release.set).start()  # TestClient returns a stream only when it ends: release the model meanwhile
+        seen: list[str] = []
+        with client.stream("GET", "/api/chat/turns/walk/events") as response:
+            name = ""
+            for line in response.iter_lines():
+                if line.startswith("event: "):
+                    name = line[7:]
+                elif line.startswith("data: ") and name == "turn":
+                    seen.append(json.loads(line[6:])["state"])
+        assert seen[0] == "RUNNING" and seen[-1] == "COMPLETED"  # the intermediate state was really observed, then the end
+
+
 def test_the_event_stream_ends_at_a_final_state_with_the_result(tmp_path: Path) -> None:
     with _client(tmp_path, settings=enabled(tmp_path), provider=ThinkingProvider()) as client:
         post(client, "streamed")
@@ -191,3 +209,59 @@ def test_a_turn_left_unfinished_by_the_previous_process_is_settled_at_start_up(t
         retry = post(client, "interrupted", "lost message")  # the client resends under the same request_id
         assert retry.status_code == 202 and retry.json()["attempt"] == 2
         assert wait_for(client, "interrupted", *FINAL)["state"] == "COMPLETED"
+
+
+def test_malformed_ids_in_the_path_are_422_never_500(tmp_path: Path) -> None:
+    with _client(tmp_path, settings=enabled(tmp_path), provider=ThinkingProvider()) as client:
+        for bad in ("bad%20id", "-dash", "x" * 129):
+            assert client.get(f"/api/chat/turns/{bad}").status_code == 422
+            assert client.post(f"/api/chat/turns/{bad}/cancel").status_code == 422
+            assert client.get(f"/api/chat/turns/{bad}/events").status_code == 422
+
+
+def test_the_origin_guard_covers_the_new_routes(tmp_path: Path) -> None:
+    with _client(tmp_path, settings=enabled(tmp_path), provider=ThinkingProvider()) as client:
+        post(client, "guarded")
+        wait_for(client, "guarded", "COMPLETED")
+        hostile = {"Origin": "https://evil.example"}
+        assert client.post("/api/chat/turns/guarded/cancel", headers=hostile).status_code == 403
+        assert client.post("/api/chat/turns", json={"request_id": "x", "message": "hi", "attachments": []}, headers=hostile).status_code == 403
+        assert client.get("/api/chat/turns/guarded", headers=hostile).status_code == 403
+
+
+def test_the_runtime_refusals_map_like_the_synchronous_route(tmp_path: Path) -> None:
+    from suzka.runtime import AgentRuntimeDurabilityError, AgentRuntimeQueueFull
+    from suzka.runtime.agent_runtime import AgentRuntimeDurabilityPhase
+
+    with _client(tmp_path, settings=enabled(tmp_path), provider=ThinkingProvider()) as client:
+        service = client.app.state.chat_turn_service
+        event = type("E", (), {"event_id": "e", "processing_sequence": None})()
+        errors = {
+            "full": (AgentRuntimeQueueFull(event), 503),
+            "durable": (AgentRuntimeDurabilityError(event, AgentRuntimeDurabilityPhase.ADMISSION, outcome_indeterminate=False), 503),
+            "unsure": (AgentRuntimeDurabilityError(event, AgentRuntimeDurabilityPhase.ADMISSION, outcome_indeterminate=True), 500),
+        }
+        for name, (error, expected) in errors.items():
+            def refuse(*args: Any, _error: Exception = error, **kwargs: Any) -> Any:
+                raise _error
+
+            real = service.runtime.submit
+            service.runtime.submit = refuse
+            try:
+                assert post(client, f"r-{name}").status_code == expected, name
+            finally:
+                service.runtime.submit = real
+        assert client.get("/api/chat/turns/r-full").json()["state"] == "FAILED"  # a refusal is recorded; a resend can retry
+        assert client.get("/api/chat/turns/r-unsure").json()["state"] == "QUEUED"  # an indeterminate one is left to the start-up pass
+
+
+def test_a_request_the_system_rejects_says_so_and_a_transcript_is_there_when_completed_is_seen(tmp_path: Path) -> None:
+    with _client(tmp_path, settings=enabled(tmp_path), provider=ThinkingProvider()) as client:
+        post(client, "ctx", "hi", context_id="no-such-context")
+        rejected = wait_for(client, "ctx", *FINAL)
+        assert rejected["state"] == "FAILED" and rejected["reason"] == "REQUEST_REJECTED"
+        session = client.post("/api/chat/sessions", json={"title": "t"}).json()["session_id"]
+        post(client, "ordered", "remember", chat_session_id=session)
+        wait_for(client, "ordered", "COMPLETED")
+        turns = client.get(f"/api/chat/sessions/{session}").json()["turns"]  # no polling: COMPLETED was recorded after the hook
+        assert [turn["role"] for turn in turns] == ["user", "assistant"]
