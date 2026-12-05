@@ -12,7 +12,7 @@ The handler (runs on the runtime's worker thread, inside the serialized handler 
 3. a cancel checkpoint and ``store.prepare`` with the transaction the coordinator will derive.  This is the ONE moment the
    cancel and the commit race, and the store decides it atomically: a cancel that got there first makes the handler raise
    ``TurnCancelled`` (the runtime's failure checkpoint then restores the committed in-memory state and records the event as
-   failed, so a cancelled turn leaves NOTHING behind); after ``prepare`` a cancel is ``TOO_LATE`` and the turn completes.
+   failed, so a cancelled turn leaves no STATE behind: no memory, experience or session record, the emotion and working memory restored; what remains is the model call itself and a failed event in the Journal, exactly what a model error leaves today); after ``prepare`` a cancel is ``TOO_LATE`` and the turn completes.
 
 When the runtime settles the future, ``_settle`` records the end: COMPLETED with the transaction, CANCELLED, or FAILED.  It
 fails a RUNNING turn on its own word (nothing was handed to the coordinator) and a PREPARED one only on the Journal's
@@ -78,7 +78,9 @@ class ChatTurnService:
                scope: Mapping[str, str | None] | None = None) -> tuple[ChatTurn, bool]:
         """Accept the turn and start it.  Returns ``(turn, started)``: ``started`` is False for a resend that found the turn
         already known (live, COMPLETED or CANCELLED).  A runtime that cannot take the event (queue full, stopping, durability)
-        fails the attempt as ADMISSION_REFUSED (a resend then starts the next attempt) and re-raises for the caller to map."""
+        fails the attempt as ADMISSION_REFUSED (a resend then starts the next attempt) and re-raises for the caller to map.
+        (Between ``accept`` and ``runtime.submit`` the turn is QUEUED with no handler yet: a concurrent resend sees ``started``
+        False for a turn whose submit may still be refused, and a crash there is closed by the start-up pass.)"""
 
         turn, created = self.store.accept(request_id, request_digest(message, selectors, scope))
         if not created:
@@ -86,12 +88,32 @@ class ChatTurnService:
         try:
             future = self.runtime.submit(AgentEventType.CHAT, AgentEventSource.API_CHAT, self._handler(request_id, turn.attempt, message, selectors))
         except _ADMISSION_ERRORS:
-            self.store.fail(request_id, turn.attempt, "ADMISSION_REFUSED")  # still QUEUED: it never ran
+            try:
+                self.store.fail(request_id, turn.attempt, "ADMISSION_REFUSED")  # still QUEUED: it never ran
+            except ChatTurnRefusal:
+                pass  # cancelled in the meantime (final already) or the row moved: the caller still gets the admission error
+            except Exception:  # noqa: BLE001 - a store problem must not hide the runtime's refusal
+                LOGGER.warning("chat turn %s: the refusal could not be recorded", request_id)
             raise
         future.add_done_callback(lambda done: self._settle(request_id, turn.attempt, done))
         return turn, True
 
     def status(self, request_id: str) -> ChatTurn | None:
+        """The turn as the index has it.  A PREPARED turn is first checked against the Journal (when a ``journal_outcome`` was
+        given): a commit whose ``complete`` could not be recorded (or a transaction that aborted) is repaired here, not only at
+        the next start-up.  OPEN and UNKNOWN stay as they are."""
+
+        turn = self.store.get(request_id)
+        if turn is None or turn.state is not TurnState.PREPARED or self._journal_outcome is None or turn.transaction_id is None:
+            return turn
+        try:
+            outcome = self._journal_outcome(turn)
+            if outcome is JournalOutcome.COMMITTED:
+                return self.store.complete(request_id, turn.attempt, turn.transaction_id)
+            if outcome is JournalOutcome.NOT_COMMITTED:
+                return self.store.fail(request_id, turn.attempt, "ABORTED", journal_confirmed=True)
+        except Exception as error:  # noqa: BLE001 - reading status never fails because the repair did
+            LOGGER.warning("chat turn %s: the status check could not repair it (%s)", request_id, type(error).__name__)
         return self.store.get(request_id)
 
     def cancel(self, request_id: str) -> ChatTurn:
@@ -151,7 +173,11 @@ class ChatTurnService:
                 return
             self._fail_after_handler_error(request_id, attempt)
             return
-        except AgentRuntimeDurabilityError:  # the outcome is uncertain: the Journal decides, at start-up
+        except AgentRuntimeDurabilityError as durability:  # the runtime fail-stopped: the Journal decides, at start-up
+            if not durability.outcome_indeterminate:  # ...except a turn whose handler never started: it cannot have committed
+                turn = self.store.get(request_id)
+                if turn is not None and turn.attempt == attempt and turn.state is TurnState.QUEUED:
+                    self.store.fail(request_id, attempt, "INTERRUPTED")
             return
         except BaseException:  # cancelled future, interpreter shutdown: nothing to record
             return
@@ -167,7 +193,10 @@ class ChatTurnService:
         if turn is None or turn.attempt != attempt:
             return
         if turn.state is TurnState.RUNNING or turn.state is TurnState.QUEUED:
-            self.store.fail(request_id, attempt, "HANDLER_FAILED")  # nothing was handed to the coordinator
+            if turn.cancel_requested:  # the client was told the cancel was accepted: that is how this turn ends, whatever raised
+                self.store.settle_cancelled(request_id, attempt)
+            else:
+                self.store.fail(request_id, attempt, "HANDLER_FAILED")  # nothing was handed to the coordinator
         elif turn.state is TurnState.PREPARED and self._journal_outcome is not None:
             outcome = self._journal_outcome(turn)
             if outcome is JournalOutcome.NOT_COMMITTED:

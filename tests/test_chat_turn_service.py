@@ -51,14 +51,18 @@ class FakeMainLoop:
 class Rig:
     def __init__(self, tmp_path: Path, capacity: int = 8, journal_outcome: Callable[[Any], JournalOutcome] | None = None) -> None:
         self.runtime = AgentRuntime(capacity)
+        self.failures: list[object] = []
 
         def nothing(_event: object) -> None:
             return None
 
+        def failed(event: object) -> None:  # the real server restores the committed state here and appends the FAILED record
+            self.failures.append(event)
+
         self.runtime.configure_durability(  # the real worker thread and Future protocol; the Journal side is a no-op here
             initial_sequence=0, admission_checkpoint=nothing, started_checkpoint=nothing, preparation_checkpoint=lambda _event, value: value,
             internal_commit_checkpoint=nothing, finalization_checkpoint=lambda _event, _evidence: None,
-            terminal_completion_checkpoint=lambda _event, _evidence: None, failure_checkpoint=nothing,
+            terminal_completion_checkpoint=lambda _event, _evidence: None, failure_checkpoint=failed,
         )
         self.runtime.start()
         self.store = ChatTurnStore(tmp_path / "turns.sqlite3")
@@ -278,3 +282,94 @@ def test_the_transaction_a_turn_is_prepared_with_is_the_one_the_coordinator_deri
     event = SimpleNamespace(event_id=done.event_id, processing_sequence=1)
     expected = TransactionCoordinator.derive_transaction_id(event, TransactionKind.EVENT_MUTATION)  # type: ignore[arg-type]
     assert done.transaction_id == expected
+
+
+def test_the_runtimes_failure_checkpoint_runs_for_a_cancelled_turn_and_not_for_a_completed_one(rig: Rig) -> None:
+    rig.service.submit("ok", "fine")
+    done = rig.wait_state("ok", TurnState.COMPLETED)
+    assert rig.failures == []  # a completed turn never goes through the failure path
+    rig.loop.entered.clear()
+    rig.loop.release.clear()
+    rig.service.submit("cut", "long")
+    assert rig.loop.entered.wait(10)
+    rig.service.cancel("cut")
+    rig.loop.release.set()
+    cancelled = rig.wait_state("cut", TurnState.CANCELLED)
+    assert len(rig.failures) == 1  # the hook that restores the committed in-memory state and records the event as failed
+    assert rig.failures[0].event_id == cancelled.event_id and rig.failures[0].event_id != done.event_id  # type: ignore[attr-defined]
+
+
+def test_an_admission_error_is_never_masked_by_a_cancel_that_got_in_between(rig: Rig) -> None:
+    real_submit = rig.runtime.submit
+
+    def cancel_then_refuse(*args: Any, **kwargs: Any) -> Any:
+        rig.service.cancel("racing")  # the client cancels between accept and the runtime's answer
+        raise AgentRuntimeQueueFull(SimpleNamespace(event_id="e", processing_sequence=None))  # type: ignore[arg-type]
+
+    rig.runtime.submit = cancel_then_refuse  # type: ignore[method-assign]
+    try:
+        with pytest.raises(AgentRuntimeQueueFull):  # the caller still gets the runtime's refusal, to map to 503
+            rig.service.submit("racing", "hello")
+    finally:
+        rig.runtime.submit = real_submit  # type: ignore[method-assign]
+    assert rig.store.get("racing").state is TurnState.CANCELLED  # type: ignore[union-attr]  # the cancel stands
+
+
+def test_a_cancel_the_client_was_told_about_wins_over_a_model_error(rig: Rig) -> None:
+    rig.loop.release.clear()
+    rig.service.submit("both", "x")
+    assert rig.loop.entered.wait(10)
+    rig.service.cancel("both")
+    rig.loop.fail_with = RuntimeError("the model fell over too")
+    rig.loop.release.set()
+    final = rig.wait_state("both", TurnState.CANCELLED, TurnState.FAILED)
+    assert final.state is TurnState.CANCELLED  # not FAILED: a resend must not re-run a turn whose cancel was accepted
+    again, started = rig.service.submit("both", "x")
+    assert started is False and again.state is TurnState.CANCELLED and rig.loop.calls == ["x"]
+
+
+def test_status_repairs_a_prepared_turn_from_the_journal(tmp_path: Path) -> None:
+    import uuid
+
+    outcomes = {"committed": JournalOutcome.COMMITTED, "aborted": JournalOutcome.NOT_COMMITTED, "open": JournalOutcome.OPEN, "unknown": JournalOutcome.UNKNOWN}
+    rig = Rig(tmp_path, journal_outcome=lambda turn: outcomes[turn.request_id])
+    try:
+        for name in outcomes:
+            rig.store.accept(name, request_digest(name, None, None))
+            rig.store.start(name, 1, str(uuid.uuid4()))
+            rig.store.prepare(name, 1, str(uuid.uuid4()))
+        assert rig.service.status("committed").state is TurnState.COMPLETED  # a commit whose complete() was never recorded
+        failed = rig.service.status("aborted")
+        assert failed.state is TurnState.FAILED and failed.reason == "ABORTED"  # type: ignore[union-attr]
+        assert rig.service.status("open").state is TurnState.PREPARED  # type: ignore[union-attr]
+        assert rig.service.status("unknown").state is TurnState.PREPARED  # type: ignore[union-attr]
+        assert rig.service.status("nothing") is None
+    finally:
+        rig.close()
+
+
+def test_a_fail_stopped_runtime_fails_the_turns_that_never_started_and_leaves_the_others(tmp_path: Path) -> None:
+    import uuid
+
+    rig = Rig(tmp_path)
+    try:
+        event = SimpleNamespace(event_id="e", processing_sequence=None)
+        for name in ("queued", "running", "unsure"):
+            rig.store.accept(name, request_digest(name, None, None))
+        rig.store.start("running", 1, str(uuid.uuid4()))
+        rig.store.start("unsure", 1, str(uuid.uuid4()))
+
+        def settle(name: str, indeterminate: bool) -> None:
+            future: Future = Future()  # type: ignore[type-arg]
+            future.set_exception(AgentRuntimeDurabilityError(event, AgentRuntimeDurabilityPhase.ADMISSION, outcome_indeterminate=indeterminate))  # type: ignore[arg-type]
+            rig.service._settle(name, 1, future)
+
+        settle("queued", False)  # the runtime stopped before this handler ever ran: it cannot have committed
+        settle("running", False)  # a handler that had started is left to the Journal
+        settle("unsure", True)
+        failed = rig.store.get("queued")
+        assert failed is not None and failed.state is TurnState.FAILED and failed.reason == "INTERRUPTED"
+        assert rig.store.get("running").state is TurnState.RUNNING  # type: ignore[union-attr]
+        assert rig.store.get("unsure").state is TurnState.RUNNING  # type: ignore[union-attr]
+    finally:
+        rig.close()
