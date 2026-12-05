@@ -958,10 +958,12 @@ class SubjectSupervisor:
         """No further cycle in this process (D1 sec. 5.3 item 6, F-14)."""
 
         reason = "threads_not_stopped:" + ",".join(alive)
-        self._terminal = True
         self._close_r18_gate()
         LOGGER.critical("subject cycle threads did not stop: %s", ",".join(alive))
         self._publish(DcState.REFUSED_RUNNING, reason)
+        # ``terminal`` is the LAST thing to become true: a reader that sees it also sees the published phase,
+        # the reason and the closed R18 gate (it used to be set first, so the phase could still read RESTARTING).
+        self._terminal = True
         with self._cv:
             stopping = self._stopping
         if self._settings.exit_on_threads_not_stopped and not stopping:
