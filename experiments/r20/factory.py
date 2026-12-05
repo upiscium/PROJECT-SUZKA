@@ -85,6 +85,7 @@ _PATH_KEYS = (
     ("event_journal", "path"),
     ("state_wal", "directory"),
     ("chat_log", "path"),
+    ("chat_turns", "path"),
     ("subject_history", "path"),
     ("r18", "target_path"),
 )

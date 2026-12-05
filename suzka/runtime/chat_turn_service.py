@@ -39,12 +39,15 @@ from suzka.runtime.agent_runtime import (
     AgentRuntimeQueueFull,
     AgentRuntimeStopped,
 )
+from suzka.identity import ValueDomainError, ValueNotFound
 from suzka.runtime.chat_context import ChatContextSelectors
+from suzka.runtime.context import ContextError
 from suzka.runtime.chat_turn_recovery import JournalOutcome
 from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState, is_episode_id, is_experience_id
 from suzka.runtime.transaction_coordinator import TransactionCoordinator
 
 LOGGER = logging.getLogger(__name__)
+_REJECTED = (ContextError, ValueNotFound, ValueDomainError)  # what the synchronous route maps to 404 / 409: the request itself is bad
 _ADMISSION_ERRORS = (AgentRuntimeAdmissionBlocked, AgentRuntimeQueueFull, AgentRuntimeStopped, AgentRuntimeDurabilityError)
 
 
@@ -85,8 +88,9 @@ class ChatTurnService:
         """Accept the turn and start it.  Returns ``(turn, started)``: ``started`` is False for a resend that found the turn
         already known (live, COMPLETED or CANCELLED).  A runtime that cannot take the event (queue full, stopping, durability)
         fails the attempt as ADMISSION_REFUSED (a resend then starts the next attempt) and re-raises for the caller to map.
-        ``on_completed(turn, public_result)`` runs once, on the runtime's worker thread, right after the turn is recorded
-        COMPLETED in THIS process (the transcript write and the R16 hook of the synchronous route belong here).  It must
+        ``on_completed(turn, outcome)`` runs once, on the runtime's worker thread, right BEFORE the turn is recorded
+        COMPLETED in THIS process (the turn it gets is still PREPARED; it is already committed) (the transcript write and the R16 hook of the synchronous route belong here; ``outcome.value`` is the public
+        result, ``outcome.event`` the admitted event).  It must
         not block on another runtime future (it runs on the worker that would have to serve it).  It never
         runs for a turn that was completed by a later start-up pass, and a failure in it is logged, never raised.
 
@@ -103,8 +107,9 @@ class ChatTurnService:
         except BaseException as refused:
             with self._pending_lock:
                 self._pending.discard((request_id, turn.attempt))
-            if isinstance(refused, _ADMISSION_ERRORS):
-                self._record_refusal(request_id, turn.attempt)
+            indeterminate = isinstance(refused, AgentRuntimeDurabilityError) and refused.outcome_indeterminate
+            if isinstance(refused, _ADMISSION_ERRORS) and not indeterminate:
+                self._record_refusal(request_id, turn.attempt)  # ... but an indeterminate one may have been admitted: leave it to start-up
             raise  # always the runtime's own error: nothing here can replace it
         future.add_done_callback(lambda done: self._settle(request_id, turn.attempt, done, on_completed))
         return turn, True
@@ -200,7 +205,7 @@ class ChatTurnService:
             if isinstance(error.__cause__, TurnCancelled):
                 self.store.settle_cancelled(request_id, attempt)
                 return
-            self._fail_after_handler_error(request_id, attempt)
+            self._fail_after_handler_error(request_id, attempt, isinstance(error.__cause__, _REJECTED))
             return
         except AgentRuntimeDurabilityError as durability:  # the runtime fail-stopped: the Journal decides, at start-up
             if not durability.outcome_indeterminate:  # ...except a turn whose handler never started: it cannot have committed
@@ -215,7 +220,7 @@ class ChatTurnService:
         turn = self.store.get(request_id)
         if turn is None or turn.attempt != attempt or turn.state is not TurnState.PREPARED or turn.transaction_id is None:
             return
-        public = getattr(outcome, "value", None)
+        public = getattr(outcome, "value", None)  # the ``AgentEventOutcome``'s value: the public ChatResult
         episode_id, experience_id = getattr(public, "episode_id", None), getattr(public, "experience_id", None)
         # The ids of what the turn committed (never text).  Each is checked here; one of an unexpected form is left out and
         # logged, so it can neither block the completion nor take a valid sibling down with it.
@@ -225,19 +230,25 @@ class ChatTurnService:
         if experience_id is not None and not is_experience_id(experience_id):
             LOGGER.warning("chat turn %s: the result's experience id has an unexpected form; recorded without it", request_id)
             experience_id = None
-        done = self.store.complete(request_id, attempt, turn.transaction_id, episode_id=episode_id, experience_id=experience_id)
+        # The turn is already committed (the Journal says so; the future settled after the coordinator finished).  The hook's
+        # effects (transcript, R16 notification) therefore run BEFORE the index says COMPLETED: a client that sees COMPLETED
+        # then also finds the transcript and the command ticket.  If recording COMPLETED then fails, the status check or the
+        # start-up pass completes the turn from the Journal; the hook is never run twice.
         if on_completed is not None:
             try:
-                on_completed(done, public)
+                on_completed(turn, outcome)  # ``turn`` is still PREPARED here; the ids are in ``outcome.value``
             except Exception as error:  # noqa: BLE001 - a hook never fails the turn or the runtime
                 LOGGER.warning("chat turn %s: the completion hook failed (%s)", request_id, type(error).__name__)
+        self.store.complete(request_id, attempt, turn.transaction_id, episode_id=episode_id, experience_id=experience_id)
 
-    def _fail_after_handler_error(self, request_id: str, attempt: int) -> None:
+    def _fail_after_handler_error(self, request_id: str, attempt: int, cause_rejected: bool = False) -> None:
         turn = self.store.get(request_id)
         if turn is None or turn.attempt != attempt:
             return
         if turn.state is TurnState.RUNNING or turn.state is TurnState.QUEUED:
-            if turn.cancel_requested:  # the client was told the cancel was accepted: that is how this turn ends, whatever raised
+            if cause_rejected:
+                self.store.fail(request_id, attempt, "REQUEST_REJECTED")  # the same request will be rejected again: not a model failure
+            elif turn.cancel_requested:  # the client was told the cancel was accepted: that is how this turn ends, whatever raised
                 self.store.settle_cancelled(request_id, attempt)
             else:
                 self.store.fail(request_id, attempt, "HANDLER_FAILED")  # nothing was handed to the coordinator

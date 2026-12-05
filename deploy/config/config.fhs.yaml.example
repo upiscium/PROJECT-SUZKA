@@ -118,6 +118,12 @@ prompt_composition:
 chat_log:
   # Display-only Chat transcript (never read by the runtime).
   path: /var/lib/project-suzka/chat_log/chat_log.sqlite3
+chat_turns:
+  # R23 (#546): durable asynchronous chat turns.  OFF by default; the index holds
+  # ids, states and digests only (no message or reply text).
+  enabled: false
+  path: /var/lib/project-suzka/chat_turns/chat_turns.sqlite3
+  retention_days: 30
 subject_history:
   # IP-10b (#376 H2, Human-approved 2026-11-14): one-way adoption at the next
   # clean startup.  Rows are never deleted; at max_page_count every later

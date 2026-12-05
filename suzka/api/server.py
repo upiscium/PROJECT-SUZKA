@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
+from collections import OrderedDict
 from typing import Any, cast
 
 import asyncio
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse
 from suzka.api.routes import (
     adapters,
     chat,
+    chat_turns,
     contexts,
     debug,
     memory,
@@ -206,6 +208,73 @@ def _sleep_learning_gate(journal: EventJournal) -> Callable[[], str | None]:
         return status.reason or "journal_soft_limit"
 
     return gate
+
+
+def _start_chat_turns(app: FastAPI, app_settings: Settings) -> None:
+    """R23 (#546): the durable chat-turn service, only when ``chat_turns.enabled``.
+
+    Runs after start-up recovery and BEFORE the runtime starts, so nothing can be admitted meanwhile: old finished turns are
+    purged (retention), then every unfinished turn of the previous process is settled from the Journal
+    (``settle_from_journal``).  Any failure leaves the feature off for this run (the routes answer 404) and never stops the
+    server: the synchronous ``POST /api/chat`` does not depend on it."""
+
+    app.state.chat_turn_service = None
+    app.state.chat_turn_tickets = OrderedDict()  # created here, not lazily: the worker and the request threads share it
+    settings = app_settings.chat_turns
+    if not settings.enabled:
+        return
+    log = logging.getLogger(__name__)
+    try:
+        from datetime import UTC, datetime, timedelta
+
+        from suzka.memory.episodic_participant import MEMORY_EPISODIC_PARTICIPANT_ID, episodic_episode_id
+        from suzka.runtime.chat_turn_recovery import journal_outcome, settle_from_journal
+        from suzka.runtime.chat_turn_service import ChatTurnService
+        from suzka.runtime.chat_turn_store import ChatTurnStore
+
+        journal = app.state.event_journal
+        cache: dict[str, Any] = {"at": 0.0, "value": None}
+
+        def inspected() -> Any:
+            """``journal.inspect()`` reads and verifies the whole Journal: one result serves the two repair callables for a
+            couple of seconds (a stale answer only delays a repair by one poll)."""
+
+            import time
+
+            now = time.monotonic()
+            if cache["value"] is None or now - cache["at"] > 2.0:
+                cache["value"], cache["at"] = journal.inspect(), now
+            return cache["value"]
+
+        store = ChatTurnStore(settings.path)
+        purged = store.purge_terminal_before(datetime.now(UTC) - timedelta(days=settings.retention_days))
+        report = settle_from_journal(store, journal.inspect())
+
+        def outcome_of(turn: Any) -> Any:
+            return journal_outcome(inspected(), event_id=turn.event_id, transaction_id=turn.transaction_id)
+
+        def episode_id_of(turn: Any) -> str | None:
+            if turn.transaction_id is None:
+                return None
+            view = inspected()
+            for transaction in (*view.completed_transactions, *view.reconciled_transactions):
+                if transaction.transaction_id == turn.transaction_id:
+                    for requirement in transaction.required_participants:
+                        if requirement.participant_id == MEMORY_EPISODIC_PARTICIPANT_ID:
+                            return episodic_episode_id(turn.transaction_id, requirement.participant_id, requirement.operation_digest)
+            return None
+
+        app.state.chat_turn_service = ChatTurnService(
+            store, app.state.agent_runtime, app.state.main_loop, journal_outcome=outcome_of, episode_id_of=episode_id_of
+        )
+        app.state.chat_turn_settle_report = report
+        log.info(
+            "chat turns on: purged %d, settled completed=%d failed=%d open=%d unknown=%d conflicted=%d errors=%d",
+            purged, len(report.completed), len(report.failed), len(report.open), len(report.unknown), len(report.conflicted), len(report.errors),
+        )
+    except Exception:
+        app.state.chat_turn_service = None
+        log.warning("chat turns could not start; the feature stays off for this run", exc_info=True)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -1514,6 +1583,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.agent_runtime.shutdown()
             app.state.event_journal.close()
             raise
+        # R23: a service left by an earlier cycle belongs to a runtime and a Journal that are gone; start from none (the routes
+        # answer 404) and let ``_start_chat_turns`` build one only where the runtime really starts.
+        app.state.chat_turn_service = None
         if (
             not app.state.external_reconciliation_required
             and app.state.startup_retention_admission_available
@@ -1531,6 +1603,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         _self_goal_rescan(app, app_settings),
                     )
                 )
+                _start_chat_turns(app, app_settings)  # R23: before the runtime accepts anything, after recovery
                 app.state.agent_runtime.start()
                 app.state.state_recovery.publish_boot_anchor(recovery)
                 if app_settings.emotion.timer_enabled:
@@ -1592,6 +1665,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if getattr(app.state, "r16_driver", None) is not None:
                 app.state.r16_driver.stop()
             app.state.emotion_timer.stop()
+            app.state.chat_turn_service = None  # R23: its runtime and Journal are about to close
             app.state.agent_runtime.shutdown()
             app.state.event_journal.close()
             if getattr(app.state, "subject_history_store", None) is not None:
@@ -1795,6 +1869,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.add_exception_handler(ChatLogUnavailable, _chat_log_unavailable)
     app.include_router(chat.router)
+    app.include_router(chat_turns.router)
     app.include_router(contexts.router)
     app.include_router(debug.router)
     app.include_router(memory.router)

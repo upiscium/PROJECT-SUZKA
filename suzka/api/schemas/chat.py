@@ -1,5 +1,7 @@
 """Chat API schemas."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, StrictStr, field_validator
 
 from suzka.identifiers import validate_identifier
@@ -103,3 +105,41 @@ class ChatSessionDetailResponse(BaseModel):
 class CommandTicketStatusResponse(BaseModel):
     status: str
     reason: str | None = None
+
+
+class ChatTurnRequest(ChatRequest):
+    """An asynchronous chat turn (R23): the same request, plus the client's own ``request_id``.
+
+    The ``request_id`` makes a resend (a lost response, a reconnect, a retry) the SAME turn: it is never run twice.  Pick a
+    fresh one (a UUID is fine) per message; reuse it only to resend that message."""
+
+    request_id: StrictStr = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    debug: Literal[False] = False
+
+
+class ChatTurnResultSchema(BaseModel):
+    """What a COMPLETED turn committed, read from the memory store by its episode id (the turn index keeps no text)."""
+
+    episode_id: str
+    response: str
+    valence: float
+    arousal: float
+    experience_id: str | None = None
+
+
+class ChatTurnResponse(BaseModel):
+    request_id: str
+    # 1 for the first run; a resend after a FAILED run starts the next attempt.
+    attempt: int
+    # QUEUED | RUNNING | PREPARED | COMPLETED | FAILED | CANCELLED (the last three are final)
+    state: str
+    reason: str
+    cancel_requested: bool
+    created_at: str
+    updated_at: str
+    result: ChatTurnResultSchema | None = None
+    # A COMPLETED turn whose reply could not be read back (the episode is unknown or the memory store is unavailable).
+    result_unavailable: bool = False
+    # IP-6b: a command turn's ticket; only for a turn completed in THIS process (tickets live in the driver's memory).
+    command_ticket: CommandTicketSchema | None = None
+    incarnation: str | None = None

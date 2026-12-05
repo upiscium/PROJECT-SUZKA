@@ -449,4 +449,9 @@ def test_cp7_registered_http_get_routes_match_source_audited_inventory(
             # 2026-11-16, #416 review P2-2).
             "/api/chat/sessions",
             "/api/chat/sessions/{session_id}",
+            # R23 (#546): a durable chat turn's state, and the reply of a COMPLETED one read by its committed episode id
+            # (the same by-id read as /api/memory/episodes/{episode_id}); a stranded PREPARED turn is repaired from the
+            # Journal on read.  Registered always, answering 404 while chat_turns.enabled is false (the default).
+            "/api/chat/turns/{request_id}",
+            "/api/chat/turns/{request_id}/events",
         }

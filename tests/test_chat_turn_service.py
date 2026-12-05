@@ -391,8 +391,10 @@ def test_a_completed_turn_records_the_ids_of_its_public_result_and_runs_the_hook
         while not seen and time.monotonic() < deadline:
             time.sleep(0.005)
         assert (done.episode_id, done.experience_id) == (EPISODE, EXPERIENCE)  # ids only: the reply text is read from memory by id
-        assert len(seen) == 1 and seen[0][0].state is TurnState.COMPLETED and seen[0][1].response == "the reply"
-        assert seen[0][0].episode_id == EPISODE
+        assert len(seen) == 1 and seen[0][1].value.response == "the reply"
+        assert seen[0][0].state is TurnState.PREPARED  # the hook runs BEFORE the index says COMPLETED (it is already committed)
+        assert seen[0][1].event.event_id == done.event_id  # the hook gets the admitted event too (the R16 driver needs it)
+        assert seen[0][1].value.episode_id == EPISODE
         again, started = rig.service.submit("hooked", "hi", on_completed=lambda turn, result: seen.append((turn, result)))
         assert started is False and again.state is TurnState.COMPLETED and len(seen) == 1  # a resend never re-runs the hook
     finally:
@@ -491,3 +493,58 @@ def test_a_wrong_form_episode_id_from_the_repair_hook_is_left_out(tmp_path: Path
         assert done.state is TurnState.COMPLETED and done.episode_id is None  # type: ignore[union-attr]
     finally:
         rig.close()
+
+
+def test_a_client_that_sees_completed_also_finds_what_the_hook_did(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, public=lambda _value: SimpleNamespace(episode_id=EPISODE, experience_id=None))
+    try:
+        effects: list[str] = []
+        states_in_hook: list[TurnState] = []
+
+        def hook(turn: Any, outcome: Any) -> None:
+            states_in_hook.append(rig.store.get("ordered").state)  # type: ignore[union-attr]
+            time.sleep(0.2)  # a slow transcript write / driver notification
+            effects.append("transcript saved")
+
+        rig.service.submit("ordered", "hi", on_completed=hook)
+        rig.wait_state("ordered", TurnState.COMPLETED)
+        assert effects == ["transcript saved"]  # COMPLETED was never visible before the hook finished
+        assert states_in_hook == [TurnState.PREPARED]
+    finally:
+        rig.close()
+
+
+def test_a_request_the_system_rejects_is_a_request_rejected_not_a_model_failure(rig: Rig) -> None:
+    from suzka.runtime.context import ContextNotFound
+
+    rig.loop.fail_with = ContextNotFound("no such context")
+    rig.service.submit("ctx", "hi", ChatContextSelectors(context_id="missing"))
+    failed = rig.wait_state("ctx", TurnState.FAILED)
+    assert failed.reason == "REQUEST_REJECTED"  # the synchronous route would have said 404: the client must not retry blindly
+    rig.loop.fail_with = RuntimeError("the model")
+    rig.service.submit("model", "hi")
+    assert rig.wait_state("model", TurnState.FAILED).reason == "HANDLER_FAILED"
+
+
+def test_an_indeterminate_admission_failure_is_not_recorded_as_a_refusal(rig: Rig) -> None:
+    real_submit = rig.runtime.submit
+    event = SimpleNamespace(event_id="e", processing_sequence=None)
+
+    def indeterminate(*args: Any, **kwargs: Any) -> Any:
+        raise AgentRuntimeDurabilityError(event, AgentRuntimeDurabilityPhase.ADMISSION, outcome_indeterminate=True)  # type: ignore[arg-type]
+
+    def determinate(*args: Any, **kwargs: Any) -> Any:
+        raise AgentRuntimeDurabilityError(event, AgentRuntimeDurabilityPhase.ADMISSION, outcome_indeterminate=False)  # type: ignore[arg-type]
+
+    try:
+        rig.runtime.submit = indeterminate  # type: ignore[method-assign]
+        with pytest.raises(AgentRuntimeDurabilityError):
+            rig.service.submit("maybe", "hi")
+        assert rig.store.get("maybe").state is TurnState.QUEUED  # type: ignore[union-attr]  # it may have been admitted: the start-up pass decides
+        rig.runtime.submit = determinate  # type: ignore[method-assign]
+        with pytest.raises(AgentRuntimeDurabilityError):
+            rig.service.submit("no", "hi")
+        refused = rig.store.get("no")
+        assert refused is not None and refused.state is TurnState.FAILED and refused.reason == "ADMISSION_REFUSED"
+    finally:
+        rig.runtime.submit = real_submit  # type: ignore[method-assign]
