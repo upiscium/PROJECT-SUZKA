@@ -557,9 +557,10 @@ def test_terminal_becomes_true_only_after_the_refusal_is_published_and_r18_is_cl
         assert seen, "terminal was never set"
         phase, reason, gate_state = seen[0]
         assert phase is DcState.REFUSED_RUNNING and str(reason).startswith("threads_not_stopped:")
-        assert gate_state is not GateState.OPEN
+        assert gate_state is not None and gate_state is not GateState.OPEN
     finally:
-        holder["owner"].free()
+        if "owner" in holder:
+            holder["owner"].free()
         sup.shutdown(timeout=2.0)
 
 
