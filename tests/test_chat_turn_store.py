@@ -1,0 +1,291 @@
+"""R23a-1 (#546): the durable chat-turn index and its closed state machine.
+
+Real SQLite files under tmp_path.  No model, no runtime, no text."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import threading
+import uuid
+
+import pytest
+
+from suzka.runtime.chat_turn_store import ChatTurnRefusal, ChatTurnStore, TurnState
+
+
+def digest(text: str = "request") -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def store(tmp_path: Path, clock: Clock | None = None) -> ChatTurnStore:
+    return ChatTurnStore(tmp_path / "state" / "turns.sqlite3", clock=clock or Clock())
+
+
+def code_of(function: object, *args: object, **kwargs: object) -> str:
+    with pytest.raises(ChatTurnRefusal) as caught:
+        function(*args, **kwargs)  # type: ignore[operator]
+    return caught.value.code
+
+
+def raw(turns: ChatTurnStore) -> sqlite3.Connection:
+    connection = sqlite3.connect(turns.path, isolation_level=None)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def test_accept_is_idempotent_and_a_different_request_under_the_same_id_conflicts(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    first, created = turns.accept("req-1", digest("a"))
+    again, created_again = turns.accept("req-1", digest("a"))
+    assert created is True and created_again is False and again == first
+    assert first.state is TurnState.QUEUED and first.reason == "ACCEPTED" and first.event_id is None and first.transaction_id is None
+    assert code_of(turns.accept, "req-1", digest("b")) == "IDEMPOTENCY_CONFLICT"
+    assert turns.get("req-2") is None
+    for bad in ("", " ", "-x", "a b", "x" * 129, "日本語"):
+        assert code_of(turns.accept, bad, digest()) == "REQUEST_INVALID"
+    assert code_of(turns.accept, "req-3", "short") == "REQUEST_INVALID"
+
+
+def test_the_whole_lifecycle_and_its_log(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("req-1", digest())
+    event, transaction = new_id(), new_id()
+    assert turns.start("req-1", event).state is TurnState.RUNNING
+    prepared = turns.prepare("req-1", transaction)
+    assert prepared.state is TurnState.PREPARED and prepared.transaction_id == transaction and prepared.event_id == event
+    done = turns.complete("req-1", transaction)
+    assert done.state is TurnState.COMPLETED and done.terminal_utc is not None
+    assert turns.events("req-1") == [(None, "QUEUED", "ACCEPTED"), ("QUEUED", "RUNNING", "STARTED"), ("RUNNING", "PREPARED", "PREPARED"),
+                                     ("PREPARED", "COMPLETED", "COMPLETED")]
+    assert turns.complete("req-1", transaction) == done  # idempotent
+    assert code_of(turns.complete, "req-1", new_id()) == "TRANSACTION_MISMATCH"
+
+
+def test_a_terminal_turn_never_changes_again(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("done", digest())
+    turns.start("done", new_id())
+    transaction = new_id()
+    turns.prepare("done", transaction)
+    turns.complete("done", transaction)
+    assert code_of(turns.fail, "done", "HANDLER_FAILED") == "ILLEGAL_TRANSITION"  # a COMPLETED turn is never failed afterwards
+    assert code_of(turns.request_cancel, "done") == "TOO_LATE"
+    assert turns.get("done").state is TurnState.COMPLETED  # type: ignore[union-attr]
+    turns.accept("failed", digest("f"))
+    failed = turns.fail("failed", "HANDLER_FAILED")
+    assert turns.fail("failed", "HANDLER_FAILED") == failed  # idempotent
+    assert code_of(turns.start, "failed", new_id()) == "ILLEGAL_TRANSITION"
+    turns.accept("cancelled", digest("c"))
+    cancelled = turns.request_cancel("cancelled")
+    assert cancelled.state is TurnState.CANCELLED and turns.request_cancel("cancelled") == cancelled
+
+
+def test_cancel_before_the_turn_runs_and_while_it_runs(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("queued", digest("q"))
+    assert turns.request_cancel("queued").state is TurnState.CANCELLED
+    assert turns.cancel_pending("queued") is True
+    assert code_of(turns.start, "queued", new_id()) == "ILLEGAL_TRANSITION"  # the handler leaves without calling the model
+    turns.accept("running", digest("r"))
+    turns.start("running", new_id())
+    assert turns.cancel_pending("running") is False
+    flagged = turns.request_cancel("running")
+    assert flagged.state is TurnState.RUNNING and flagged.cancel_requested is True
+    assert turns.cancel_pending("running") is True
+    assert code_of(turns.prepare, "running", new_id()) == "CANCEL_REQUESTED"  # the cancel got there first
+    settled = turns.settle_cancelled("running")
+    assert settled.state is TurnState.CANCELLED and turns.settle_cancelled("running") == settled
+    turns.accept("plain", digest("p"))
+    turns.start("plain", new_id())
+    assert code_of(turns.settle_cancelled, "plain") == "ILLEGAL_TRANSITION"  # nothing was requested
+
+
+def test_a_cancel_after_prepare_is_too_late_and_the_two_cannot_both_win(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("late", digest("l"))
+    turns.start("late", new_id())
+    turns.prepare("late", new_id())
+    assert code_of(turns.request_cancel, "late") == "TOO_LATE"
+    wins = {"prepare": 0, "cancel": 0}
+    for index in range(20):
+        request_id = f"race-{index}"
+        turns.accept(request_id, digest(request_id))
+        turns.start(request_id, new_id())
+        barrier = threading.Barrier(2)
+
+        def do_prepare() -> None:
+            barrier.wait()
+            try:
+                turns.prepare(request_id, new_id())
+                wins["prepare"] += 1
+            except ChatTurnRefusal:
+                pass
+
+        def do_cancel() -> None:
+            barrier.wait()
+            try:
+                turns.request_cancel(request_id)
+                wins["cancel"] += 1
+            except ChatTurnRefusal:
+                pass
+
+        threads = [threading.Thread(target=do_prepare), threading.Thread(target=do_cancel)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        final = turns.get(request_id)
+        assert final is not None
+        if final.state is TurnState.PREPARED:
+            assert final.cancel_requested is False  # never both prepared and cancel-flagged
+        else:
+            assert final.state is TurnState.RUNNING and final.cancel_requested is True
+    assert wins["prepare"] + wins["cancel"] >= 20
+
+
+def test_concurrent_accepts_of_one_id_make_one_row(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    results: list[bool] = []
+    errors: list[Exception] = []
+    barrier = threading.Barrier(8)
+
+    def go() -> None:
+        barrier.wait()
+        try:
+            results.append(turns.accept("same", digest("s"))[1])
+        except Exception as error:  # noqa: BLE001 - collected for the assertion
+            errors.append(error)
+
+    threads = [threading.Thread(target=go) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and results.count(True) == 1 and results.count(False) == 7
+    assert len(raw(turns).execute("SELECT * FROM turns").fetchall()) == 1
+
+
+def test_the_database_itself_refuses_illegal_changes(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("req", digest())
+    connection = raw(turns)
+    for statement in (
+        "UPDATE turns SET state = 'COMPLETED', transaction_id = '" + new_id() + "', terminal_utc = 'x' WHERE request_id = 'req'",  # QUEUED -> COMPLETED
+        "UPDATE turns SET request_digest = '" + "0" * 64 + "' WHERE request_id = 'req'",
+        "UPDATE turns SET request_id = 'other' WHERE request_id = 'req'",
+        "DELETE FROM turns WHERE request_id = 'req'",
+        "DELETE FROM turn_events WHERE request_id = 'req'",
+        "UPDATE turn_events SET reason = 'STARTED'",
+    ):
+        with pytest.raises(sqlite3.DatabaseError):
+            connection.execute(statement)
+    turns.start("req", new_id())
+    transaction = new_id()
+    turns.prepare("req", transaction)
+    for statement in (
+        "UPDATE turns SET transaction_id = '" + new_id() + "' WHERE request_id = 'req'",  # set once
+        "UPDATE turns SET event_id = '" + new_id() + "' WHERE request_id = 'req'",
+        "UPDATE turns SET cancel_requested = 1 WHERE request_id = 'req'",  # too late to cancel
+        "UPDATE turns SET state = 'RUNNING' WHERE request_id = 'req'",  # no way back
+    ):
+        with pytest.raises(sqlite3.DatabaseError):
+            connection.execute(statement)
+    turns.complete("req", transaction)
+    with pytest.raises(sqlite3.DatabaseError):
+        connection.execute("UPDATE turns SET reason = 'ABORTED' WHERE request_id = 'req'")  # terminal is final
+
+
+def test_a_prepared_or_completed_row_must_carry_its_transaction(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("req", digest())
+    turns.start("req", new_id())
+    with pytest.raises(sqlite3.DatabaseError):
+        raw(turns).execute("UPDATE turns SET state = 'PREPARED' WHERE request_id = 'req'")  # no transaction id
+
+
+def test_start_up_closes_queued_and_running_turns_and_leaves_prepared_ones(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    for name in ("queued", "running", "prepared", "completed"):
+        turns.accept(name, digest(name))
+    turns.start("running", new_id())
+    turns.start("prepared", new_id())
+    turns.prepare("prepared", new_id())
+    turns.start("completed", new_id())
+    transaction = new_id()
+    turns.prepare("completed", transaction)
+    turns.complete("completed", transaction)
+    settled = turns.settle_interrupted()
+    assert sorted(t.request_id for t in settled) == ["queued", "running"]
+    assert all(t.state is TurnState.FAILED and t.reason == "INTERRUPTED" for t in settled)
+    assert [t.request_id for t in turns.unfinished()] == ["prepared"]
+    assert turns.get("completed").state is TurnState.COMPLETED  # type: ignore[union-attr]
+    assert turns.settle_interrupted() == []  # nothing left to settle
+
+
+def test_a_resend_after_an_interruption_is_the_same_failed_turn_not_a_new_run(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    turns.accept("req", digest("a"))
+    turns.start("req", new_id())
+    turns.settle_interrupted()
+    again, created = turns.accept("req", digest("a"))
+    assert created is False and again.state is TurnState.FAILED and again.reason == "INTERRUPTED"
+    # the client retries under a NEW request id: that is a new turn (the resend policy is the caller's, 23b)
+    fresh, fresh_created = turns.accept("req-retry", digest("a"))
+    assert fresh_created is True and fresh.state is TurnState.QUEUED
+
+
+def test_retention_deletes_only_old_terminal_turns(tmp_path: Path) -> None:
+    clock = Clock()
+    turns = store(tmp_path, clock)
+    turns.accept("old-failed", digest("1"))
+    turns.fail("old-failed", "HANDLER_FAILED")
+    turns.accept("live", digest("2"))
+    clock.now += timedelta(days=31)
+    turns.accept("recent-failed", digest("3"))
+    turns.fail("recent-failed", "HANDLER_FAILED")
+    removed = turns.purge_terminal_before(clock.now - timedelta(days=30))
+    assert removed == 1 and turns.get("old-failed") is None and turns.get("live") is not None and turns.get("recent-failed") is not None
+    assert turns.events("old-failed") == []
+    assert [row[0] for row in raw(turns).execute("SELECT request_id FROM turns ORDER BY request_id")] == ["live", "recent-failed"]
+
+
+def test_the_store_is_private_holds_no_text_and_refuses_foreign_files(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    assert stat.S_IMODE(turns.path.stat().st_mode) == 0o600
+    columns = {row[1] for row in raw(turns).execute("PRAGMA table_info(turns)")}
+    assert columns == {"request_id", "request_digest", "state", "cancel_requested", "event_id", "transaction_id", "reason", "created_utc",
+                       "updated_utc", "terminal_utc"}  # ids, digest, state: no message text, no reply
+    link = tmp_path / "link.sqlite3"
+    os.symlink(turns.path, link)
+    assert code_of(ChatTurnStore, link) == "STORE_INVALID"
+    foreign = tmp_path / "foreign.sqlite3"
+    sqlite3.connect(foreign).executescript("CREATE TABLE other (x INTEGER);")
+    assert code_of(ChatTurnStore, foreign) == "STORE_INVALID"
+    again = ChatTurnStore(turns.path)  # reopening an existing store is fine
+    assert again.get("nothing") is None
+
+
+def test_a_missing_turn_is_not_found(tmp_path: Path) -> None:
+    turns = store(tmp_path)
+    for call in (lambda: turns.start("nope", new_id()), lambda: turns.request_cancel("nope"), lambda: turns.prepare("nope", new_id()),
+                 lambda: turns.complete("nope", new_id()), lambda: turns.fail("nope", "HANDLER_FAILED"), lambda: turns.settle_cancelled("nope")):
+        assert code_of(call) == "NOT_FOUND"
+    assert turns.cancel_pending("nope") is True  # an unknown turn is not worth running
+    assert code_of(turns.fail, "nope", "BOGUS") == "REQUEST_INVALID"
