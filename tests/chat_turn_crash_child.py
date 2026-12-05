@@ -4,8 +4,10 @@
     python tests/chat_turn_crash_child.py ROOT inspect        restart on the same files, report the turn, resend if it FAILED
 
 POINT: accept (right after the index recorded the turn), model (inside the model call), prepare (right after the turn was
-prepared), complete (after the runtime committed it, right before the index would say COMPLETED), none.
-Prints one JSON line on stdout.  A test helper, not part of the application."""
+prepared), finalize (the Journal has the transaction PREPARED, no participant has finalized: an IN-DOUBT transaction),
+complete (after the runtime committed it, right before the index would say COMPLETED), none.
+Prints one JSON line on stdout.  A test helper, not part of the application: it imports tests/test_fastapi_backend.py (so it
+needs pytest and the project's packages: run it with the interpreter and PYTHONPATH of the test run, as the tests do)."""
 
 from __future__ import annotations
 
@@ -68,6 +70,16 @@ def main() -> None:
             return super().generate(prompt)
 
     if mode == "run":
+        from suzka.memory.episodic_participant import MemoryEpisodicParticipant
+
+        finalize = MemoryEpisodicParticipant.finalize
+
+        def killing_finalize(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if point == "finalize":
+                die()  # the Journal has transaction_prepared and no participant_finalized
+            return finalize(self, *args, **kwargs)
+
+        MemoryEpisodicParticipant.finalize = killing_finalize  # type: ignore[method-assign]
         accept, prepare, complete = ChatTurnStore.accept, ChatTurnStore.prepare, ChatTurnStore.complete
 
         def killing_accept(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -89,22 +101,31 @@ def main() -> None:
 
         ChatTurnStore.accept, ChatTurnStore.prepare, ChatTurnStore.complete = killing_accept, killing_prepare, killing_complete  # type: ignore[method-assign]
 
+    session_file = root / "session_id.txt"
     with _client(root, settings=settings_for(root), provider=Provider()) as client:
+        # what the START-UP pass did, read from the index itself BEFORE any request (a GET would also repair lazily)
+        row = ChatTurnStore(settings_for(root).chat_turns.path).get(REQUEST_ID)
+        after_start = None if row is None else {"state": row.state.value, "attempt": row.attempt, "reason": row.reason, "episode_id": row.episode_id}
         if mode == "run":
-            client.post("/api/chat/turns", json={"request_id": REQUEST_ID, "message": MESSAGE, "attachments": []})
+            session = client.post("/api/chat/sessions", json={"title": "crash"}).json()["session_id"]
+            session_file.write_text(session, encoding="utf-8")
+            client.post("/api/chat/turns", json={"request_id": REQUEST_ID, "message": MESSAGE, "attachments": [], "chat_session_id": session})
             body = wait_final(client, REQUEST_ID)
         else:
+            session = session_file.read_text(encoding="utf-8")
             body = client.get(f"/api/chat/turns/{REQUEST_ID}").json()
             before = {"state": body.get("state"), "attempt": body.get("attempt"), "reason": body.get("reason")}
             if body.get("state") == "FAILED":  # the client resends under the same request_id
-                client.post("/api/chat/turns", json={"request_id": REQUEST_ID, "message": MESSAGE, "attachments": []})
+                client.post("/api/chat/turns", json={"request_id": REQUEST_ID, "message": MESSAGE, "attachments": [], "chat_session_id": session})
                 body = wait_final(client, REQUEST_ID)
             body = {**body, "before": before}
         episodes = client.app.state.memory_system._get_unarchived_episodic_records()
+        transcript = client.get(f"/api/chat/sessions/{session}").json()["turns"]
         print(json.dumps({"state": body.get("state"), "attempt": body.get("attempt"), "reason": body.get("reason"), "before": body.get("before"),
+                          "after_start": after_start,
                           "response": (body.get("result") or {}).get("response"), "episode_id": (body.get("result") or {}).get("episode_id"),
                           "result_unavailable": body.get("result_unavailable"), "episodes": len(episodes),
-                          "episode_responses": sorted(record.response for record in episodes)}))
+                          "episode_responses": sorted(record.response for record in episodes), "transcript_rows": len(transcript)}))
 
 
 if __name__ == "__main__":
