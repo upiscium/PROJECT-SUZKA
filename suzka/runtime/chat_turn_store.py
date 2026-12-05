@@ -1,0 +1,501 @@
+"""R23 (#546, unit 23a-1): the durable index of chat turns, with a closed state machine.
+
+One row per client ``request_id``: its state (QUEUED -> RUNNING -> PREPARED -> COMPLETED, or FAILED / CANCELLED), the
+runtime event and transaction that carry it, and a digest of the request.  It holds NO text: the user's message and the
+reply live in the stores that already hold them (memory, experience, transcript); a result is found from the
+``transaction_id`` (the episode id derives from it).
+
+What the store guarantees, enforced by SQLite triggers and constraints (not by the callers):
+
+* a ``request_id`` has at most one row; a second ``accept`` with the same digest returns it (an idempotent resend), with
+  another digest it is ``IDEMPOTENCY_CONFLICT``;
+* only the closed transitions exist (QUEUED -> RUNNING | CANCELLED | FAILED; RUNNING -> PREPARED | CANCELLED | FAILED;
+  PREPARED -> COMPLETED | FAILED) and a terminal row never changes again (a COMPLETED turn is never failed afterwards);
+* identity, ``event_id`` and ``transaction_id`` are set once;
+* PREPARED needs a transaction id and no pending cancel: a cancel that arrives first wins, one that arrives after
+  PREPARED is ``TOO_LATE`` (decided in one transaction, so the two cannot both succeed);
+* the state log is append-only while a turn is live.
+
+A turn that was QUEUED or RUNNING when the process ended cannot be resumed (its handler died with the process):
+``settle_interrupted`` closes it as FAILED(INTERRUPTED) at start-up.  PREPARED turns are the transaction
+participant's to settle (``ChatTurnParticipant``, 23a-2)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Final
+
+SCHEMA_VERSION: Final = 1
+_REQUEST_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_UUID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
+
+
+class TurnState(StrEnum):
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    PREPARED = "PREPARED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+TERMINAL: Final = frozenset({TurnState.COMPLETED, TurnState.FAILED, TurnState.CANCELLED})
+TRANSITIONS: Final = {
+    TurnState.QUEUED: frozenset({TurnState.RUNNING, TurnState.CANCELLED, TurnState.FAILED}),
+    TurnState.RUNNING: frozenset({TurnState.PREPARED, TurnState.CANCELLED, TurnState.FAILED}),
+    TurnState.PREPARED: frozenset({TurnState.COMPLETED, TurnState.FAILED}),
+}
+REASONS: Final = frozenset({
+    "ACCEPTED", "STARTED", "PREPARED", "COMPLETED", "CANCELLED", "CANCEL_REQUESTED", "HANDLER_FAILED", "INTERRUPTED", "ABORTED", "ADMISSION_REFUSED",
+})
+FAIL_REASONS: Final = frozenset({"HANDLER_FAILED", "INTERRUPTED", "ABORTED", "ADMISSION_REFUSED"})
+
+
+class ChatTurnRefusal(ValueError):
+    """A closed refusal; ``code`` names it and ``detail`` never holds message text."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True, slots=True)
+class ChatTurn:
+    request_id: str
+    request_digest: str
+    state: TurnState
+    cancel_requested: bool
+    event_id: str | None
+    transaction_id: str | None
+    reason: str
+    created_utc: str
+    updated_utc: str
+    terminal_utc: str | None
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _statements() -> tuple[str, ...]:
+    states = ",".join(f"'{state.value}'" for state in TurnState)
+    reasons = ",".join(f"'{reason}'" for reason in sorted(REASONS))
+    terminal = ",".join(f"'{state.value}'" for state in sorted(TERMINAL, key=str))
+    allowed = " OR ".join(
+        f"(OLD.state = '{old.value}' AND NEW.state IN ({','.join(repr(new.value) for new in sorted(news, key=str))}))"
+        for old, news in TRANSITIONS.items()
+    )
+    return (
+        f"""CREATE TABLE turns (
+    request_id TEXT PRIMARY KEY NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128 AND request_id NOT GLOB '*[^A-Za-z0-9._:-]*'),
+    request_digest TEXT NOT NULL CHECK (length(request_digest) = 64 AND request_digest NOT GLOB '*[^0-9a-f]*'),
+    state TEXT NOT NULL CHECK (state IN ({states})),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    event_id TEXT UNIQUE CHECK (event_id IS NULL OR (length(event_id) = 36 AND event_id NOT GLOB '*[^0-9a-f-]*')),
+    transaction_id TEXT UNIQUE CHECK (transaction_id IS NULL OR (length(transaction_id) = 36 AND transaction_id NOT GLOB '*[^0-9a-f-]*')),
+    reason TEXT NOT NULL CHECK (reason IN ({reasons})),
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    terminal_utc TEXT,
+    CHECK ((state IN ({terminal})) = (terminal_utc IS NOT NULL)),
+    CHECK (state != 'QUEUED' OR (cancel_requested = 0 AND event_id IS NULL AND transaction_id IS NULL)),
+    CHECK (state != 'RUNNING' OR (event_id IS NOT NULL AND transaction_id IS NULL)),
+    CHECK (state NOT IN ('PREPARED', 'COMPLETED') OR (event_id IS NOT NULL AND transaction_id IS NOT NULL)),
+    CHECK (state NOT IN ('PREPARED', 'COMPLETED') OR cancel_requested = 0)
+) STRICT""",
+        f"""CREATE TABLE turn_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL REFERENCES turns (request_id),
+    from_state TEXT,
+    to_state TEXT NOT NULL CHECK (to_state IN ({states})),
+    reason TEXT NOT NULL CHECK (reason IN ({reasons})),
+    at_utc TEXT NOT NULL
+) STRICT""",
+        "CREATE TRIGGER turn_events_no_update BEFORE UPDATE ON turn_events BEGIN SELECT RAISE(ABORT, 'turn events are append-only'); END",
+        f"""CREATE TRIGGER turn_events_delete_only_when_terminal BEFORE DELETE ON turn_events
+WHEN EXISTS (SELECT 1 FROM turns WHERE request_id = OLD.request_id AND state NOT IN ({terminal}))
+BEGIN SELECT RAISE(ABORT, 'a live turn''s events are never deleted'); END""",
+        f"""CREATE TRIGGER turns_delete_only_when_terminal BEFORE DELETE ON turns
+WHEN OLD.state NOT IN ({terminal})
+BEGIN SELECT RAISE(ABORT, 'a live turn is never deleted'); END""",
+        f"""CREATE TRIGGER turns_state_machine BEFORE UPDATE OF state ON turns
+WHEN NEW.state IS NOT OLD.state AND NOT ({allowed})
+BEGIN SELECT RAISE(ABORT, 'illegal turn state transition'); END""",
+        """CREATE TRIGGER turns_identity_is_fixed BEFORE UPDATE ON turns
+WHEN NEW.request_id IS NOT OLD.request_id OR NEW.request_digest IS NOT OLD.request_digest OR NEW.created_utc IS NOT OLD.created_utc
+BEGIN SELECT RAISE(ABORT, 'a turn''s identity never changes'); END""",
+        """CREATE TRIGGER turns_links_are_set_once BEFORE UPDATE ON turns
+WHEN (OLD.event_id IS NOT NULL AND NEW.event_id IS NOT OLD.event_id) OR (OLD.transaction_id IS NOT NULL AND NEW.transaction_id IS NOT OLD.transaction_id)
+BEGIN SELECT RAISE(ABORT, 'event and transaction ids are set once'); END""",
+        f"""CREATE TRIGGER turns_terminal_is_final BEFORE UPDATE ON turns
+WHEN OLD.state IN ({terminal})
+BEGIN SELECT RAISE(ABORT, 'a terminal turn never changes'); END""",
+        """CREATE TRIGGER turns_cancel_only_while_running BEFORE UPDATE OF cancel_requested ON turns
+WHEN NEW.cancel_requested = 1 AND OLD.cancel_requested = 0 AND OLD.state != 'RUNNING'
+BEGIN SELECT RAISE(ABORT, 'a cancel can only be requested of a running turn'); END""",
+        """CREATE TRIGGER turns_cancel_flag_is_one_way BEFORE UPDATE OF cancel_requested ON turns
+WHEN OLD.cancel_requested = 1 AND NEW.cancel_requested = 0
+BEGIN SELECT RAISE(ABORT, 'a requested cancel is never withdrawn'); END""",
+        """CREATE TRIGGER turns_prepare_needs_no_pending_cancel BEFORE UPDATE ON turns
+WHEN NEW.state = 'PREPARED' AND (NEW.cancel_requested = 1 OR OLD.cancel_requested = 1)
+BEGIN SELECT RAISE(ABORT, 'a cancelled turn cannot be prepared'); END""",
+        f"PRAGMA user_version = {SCHEMA_VERSION}",
+    )
+
+
+def _schema_of(connection: sqlite3.Connection) -> dict[str, str]:
+    """Every table, index and trigger of a database, as name -> its CREATE text."""
+
+    return {name: sql for name, sql in connection.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL")}
+
+
+_REFERENCE: dict[str, str] = {}
+
+
+def _reference_schema() -> dict[str, str]:
+    """The schema this version creates, built once in memory: an existing store must match it exactly (a dropped trigger or a
+    loosened constraint is as bad as a foreign file)."""
+
+    if not _REFERENCE:
+        with closing(sqlite3.connect(":memory:")) as scratch:
+            for statement in _statements():
+                scratch.execute(statement)
+            _REFERENCE.update(_schema_of(scratch))
+    return _REFERENCE
+
+
+class ChatTurnStore:
+    """The turn index.  Every method opens, uses and closes its own connection (no state shared between threads)."""
+
+    def __init__(self, path: Path, *, clock: Callable[[], datetime] = utc_now) -> None:
+        self.path = path
+        self._clock = clock
+        if path.is_symlink():
+            raise ChatTurnRefusal("STORE_INVALID", "the turn store must not be a symlink")
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))  # private from the first byte (never widened by the umask)
+        os.chmod(path, 0o600)
+        # Look at the file BEFORE anything is written to it (no WAL switch on a file that is then refused).
+        try:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30.0)) as probe:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+                existing = _schema_of(probe)
+        except sqlite3.DatabaseError as error:
+            raise ChatTurnRefusal("STORE_INVALID", "the file is not a turn store database") from error
+        if version == SCHEMA_VERSION and existing != _reference_schema():
+            raise ChatTurnRefusal("STORE_INVALID", "the database is not this store's schema (a table, trigger or constraint differs)")
+        if version not in (0, SCHEMA_VERSION):
+            raise ChatTurnRefusal("STORE_INVALID", "unsupported turn store schema")
+        if version == 0 and existing:
+            raise ChatTurnRefusal("STORE_INVALID", "the file is a database that is not a turn store")
+        with self._connect() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")  # one writer: a second first start waits, then sees the schema
+                if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    if connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] != 0:
+                        raise ChatTurnRefusal("STORE_INVALID", "the file is a database that is not a turn store")
+                    for statement in _statements():
+                        connection.execute(statement)
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, timeout=30.0, isolation_level=None)) as connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            self._enable_wal(connection)
+            connection.execute("PRAGMA synchronous = FULL")
+            connection.row_factory = sqlite3.Row
+            yield connection
+
+    @staticmethod
+    def _enable_wal(connection: sqlite3.Connection) -> None:
+        """``PRAGMA journal_mode = WAL`` does not wait for the busy timeout (the first start of two processes at once):
+        retry for a few seconds (see ``JobStore._enable_wal``)."""
+
+        for _attempt in range(200):
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as error:
+                busy = getattr(error, "sqlite_errorname", "") in ("SQLITE_BUSY", "SQLITE_LOCKED") or "locked" in str(error) or "busy" in str(error)
+                if not busy:
+                    raise
+                time.sleep(0.05)
+        connection.execute("PRAGMA journal_mode = WAL")
+
+    def _now(self) -> str:
+        return self._clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    @staticmethod
+    def _turn(row: sqlite3.Row) -> ChatTurn:
+        return ChatTurn(
+            row["request_id"], row["request_digest"], TurnState(row["state"]), bool(row["cancel_requested"]), row["event_id"],
+            row["transaction_id"], row["reason"], row["created_utc"], row["updated_utc"], row["terminal_utc"],
+        )
+
+    @staticmethod
+    def _check_id(value: object, pattern: re.Pattern[str], what: str) -> str:
+        if type(value) is not str or not pattern.fullmatch(value):
+            raise ChatTurnRefusal("REQUEST_INVALID", f"{what} form")
+        return value
+
+    def _locked(self, work: Callable[[sqlite3.Connection], ChatTurn | list[ChatTurn] | int]) -> ChatTurn | list[ChatTurn] | int:
+        with self._connect() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                result = work(connection)
+                connection.execute("COMMIT")
+                return result
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def _row(self, connection: sqlite3.Connection, request_id: str) -> sqlite3.Row:
+        row = connection.execute("SELECT * FROM turns WHERE request_id = ?", (request_id,)).fetchone()
+        if row is None:
+            raise ChatTurnRefusal("NOT_FOUND", "no such turn")
+        return row
+
+    def _move(self, connection: sqlite3.Connection, request_id: str, new: TurnState, reason: str, **fields: object) -> ChatTurn:
+        """One state change and its log line, in the caller's transaction.  Illegal moves are refused by the triggers."""
+
+        old = self._row(connection, request_id)
+        if old["state"] == new.value:
+            raise ChatTurnRefusal("ILLEGAL_TRANSITION", f"the turn is already {new.value}")
+        now = self._now()
+        assignments = ["state = ?", "reason = ?", "updated_utc = ?", "terminal_utc = ?"]
+        values: list[object] = [new.value, reason, now, now if new in TERMINAL else None]
+        for column, value in fields.items():
+            assignments.append(f"{column} = ?")
+            values.append(value)
+        try:
+            connection.execute(f"UPDATE turns SET {', '.join(assignments)} WHERE request_id = ?", (*values, request_id))
+        except sqlite3.IntegrityError as error:
+            if "UNIQUE" in str(error):
+                raise ChatTurnRefusal("LINK_CONFLICT", "that event or transaction id belongs to another turn") from error
+            raise ChatTurnRefusal("ILLEGAL_TRANSITION", f"{old['state']} -> {new.value}: {str(error)[:80]}") from error
+        connection.execute(
+            "INSERT INTO turn_events (request_id, from_state, to_state, reason, at_utc) VALUES (?, ?, ?, ?, ?)",
+            (request_id, old["state"], new.value, reason, now),
+        )
+        return self._turn(self._row(connection, request_id))
+
+    # ------------------------------------------------------------------ the lifecycle
+
+    def accept(self, request_id: str, request_digest: str) -> tuple[ChatTurn, bool]:
+        """Record a new QUEUED turn.  The same ``request_id`` and digest again returns the turn it made (``created`` False);
+        the same id with another digest is ``IDEMPOTENCY_CONFLICT``."""
+
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+        self._check_id(request_digest, _DIGEST, "request_digest")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = connection.execute("SELECT * FROM turns WHERE request_id = ?", (request_id,)).fetchone()
+            if row is not None:
+                if row["request_digest"] != request_digest:
+                    raise ChatTurnRefusal("IDEMPOTENCY_CONFLICT", "that request_id was used for another request")
+                return self._turn(row)
+            now = self._now()
+            connection.execute(
+                "INSERT INTO turns (request_id, request_digest, state, cancel_requested, reason, created_utc, updated_utc) "
+                "VALUES (?, ?, 'QUEUED', 0, 'ACCEPTED', ?, ?)", (request_id, request_digest, now, now),
+            )
+            connection.execute(
+                "INSERT INTO turn_events (request_id, from_state, to_state, reason, at_utc) VALUES (?, NULL, 'QUEUED', 'ACCEPTED', ?)",
+                (request_id, now),
+            )
+            return self._turn(self._row(connection, request_id))
+
+        with self._connect() as connection:  # the lookup and the insert in ONE transaction: no race on the id
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                existed = connection.execute("SELECT 1 FROM turns WHERE request_id = ?", (request_id,)).fetchone() is not None
+                turn = work(connection)
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        return turn, not existed
+
+    def get(self, request_id: str) -> ChatTurn | None:
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM turns WHERE request_id = ?", (request_id,)).fetchone()
+        return None if row is None else self._turn(row)
+
+    def start(self, request_id: str, event_id: str) -> ChatTurn:
+        """QUEUED -> RUNNING, binding the runtime event.  A turn cancelled while it waited is not QUEUED any more:
+        ``ILLEGAL_TRANSITION`` (the handler then leaves without calling the model)."""
+
+        self._check_id(event_id, _UUID, "event_id")
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = self._row(connection, request_id)
+            if TurnState(row["state"]) is TurnState.RUNNING and row["event_id"] == event_id:
+                return self._turn(row)  # the same start again: nothing to write
+            return self._move(connection, request_id, TurnState.RUNNING, "STARTED", event_id=event_id)
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    def request_cancel(self, request_id: str) -> ChatTurn:
+        """QUEUED -> CANCELLED at once; RUNNING gets ``cancel_requested`` (the handler settles it at its next checkpoint);
+        an already CANCELLED turn is returned as it is; PREPARED / COMPLETED / FAILED is ``TOO_LATE``."""
+
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = self._row(connection, request_id)
+            state = TurnState(row["state"])
+            if state is TurnState.CANCELLED:
+                return self._turn(row)
+            if state is TurnState.QUEUED:
+                return self._move(connection, request_id, TurnState.CANCELLED, "CANCELLED")
+            if state is TurnState.RUNNING:
+                if not row["cancel_requested"]:
+                    now = self._now()
+                    connection.execute("UPDATE turns SET cancel_requested = 1, updated_utc = ? WHERE request_id = ?", (now, request_id))
+                    connection.execute(
+                        "INSERT INTO turn_events (request_id, from_state, to_state, reason, at_utc) VALUES (?, 'RUNNING', 'RUNNING', 'CANCEL_REQUESTED', ?)",
+                        (request_id, now),
+                    )
+                return self._turn(self._row(connection, request_id))
+            raise ChatTurnRefusal("TOO_LATE", f"the turn is {state.value}")
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    def cancel_pending(self, request_id: str) -> bool:
+        """Whether the handler should stop at this checkpoint (a cancel was requested, or the turn is already CANCELLED)."""
+
+        turn = self.get(request_id)
+        return turn is None or turn.cancel_requested or turn.state is TurnState.CANCELLED
+
+    def settle_cancelled(self, request_id: str) -> ChatTurn:
+        """RUNNING (cancel requested) -> CANCELLED, from the handler's checkpoint."""
+
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = self._row(connection, request_id)
+            if TurnState(row["state"]) is TurnState.CANCELLED:
+                return self._turn(row)
+            if not row["cancel_requested"]:
+                raise ChatTurnRefusal("ILLEGAL_TRANSITION", "no cancel was requested")
+            return self._move(connection, request_id, TurnState.CANCELLED, "CANCELLED")
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    def prepare(self, request_id: str, transaction_id: str) -> ChatTurn:
+        """RUNNING -> PREPARED, binding the transaction.  Refused (``CANCEL_REQUESTED``) if a cancel got there first; after
+        this point a cancel is ``TOO_LATE``.  Idempotent for the same transaction."""
+
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+        self._check_id(transaction_id, _UUID, "transaction_id")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = self._row(connection, request_id)
+            if TurnState(row["state"]) is TurnState.PREPARED and row["transaction_id"] == transaction_id:
+                return self._turn(row)
+            if row["cancel_requested"]:
+                raise ChatTurnRefusal("CANCEL_REQUESTED", "a cancel arrived before the turn was prepared")
+            return self._move(connection, request_id, TurnState.PREPARED, "PREPARED", transaction_id=transaction_id)
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    def complete(self, request_id: str, transaction_id: str) -> ChatTurn:
+        """PREPARED -> COMPLETED.  Idempotent for the same transaction (a finalize that runs twice, or a reconcile)."""
+
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+        self._check_id(transaction_id, _UUID, "transaction_id")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = self._row(connection, request_id)
+            if row["transaction_id"] != transaction_id:
+                raise ChatTurnRefusal("TRANSACTION_MISMATCH", "the turn belongs to another transaction")
+            if TurnState(row["state"]) is TurnState.COMPLETED:
+                return self._turn(row)
+            return self._move(connection, request_id, TurnState.COMPLETED, "COMPLETED")
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    def fail(self, request_id: str, reason: str) -> ChatTurn:
+        """Any live turn -> FAILED.  A turn that is already FAILED is returned as it is; COMPLETED / CANCELLED stay (a
+        terminal turn is never rewritten), which is ``ILLEGAL_TRANSITION``."""
+
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+        if reason not in FAIL_REASONS:
+            raise ChatTurnRefusal("REQUEST_INVALID", "unknown failure reason")
+
+        def work(connection: sqlite3.Connection) -> ChatTurn:
+            row = self._row(connection, request_id)
+            if TurnState(row["state"]) is TurnState.FAILED:
+                return self._turn(row)
+            return self._move(connection, request_id, TurnState.FAILED, reason)
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------ start-up and retention
+
+    def settle_interrupted(self) -> list[ChatTurn]:
+        """At start-up: every QUEUED or RUNNING turn belonged to a handler that died with the previous process; close it as
+        FAILED(INTERRUPTED).  PREPARED turns are left to the transaction participant's reconcile.
+
+        START-UP ONLY, before the runtime accepts anything: the store has no owner or epoch, so a late call (or a second
+        process on the same file) would fail another live process's turns."""
+
+        def work(connection: sqlite3.Connection) -> list[ChatTurn]:
+            rows = connection.execute("SELECT request_id FROM turns WHERE state IN ('QUEUED', 'RUNNING') ORDER BY created_utc, request_id").fetchall()
+            return [self._move(connection, row["request_id"], TurnState.FAILED, "INTERRUPTED") for row in rows]
+
+        return self._locked(work)  # type: ignore[return-value]
+
+    def unfinished(self) -> list[ChatTurn]:
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM turns WHERE state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') ORDER BY created_utc, request_id").fetchall()
+        return [self._turn(row) for row in rows]
+
+    def events(self, request_id: str) -> list[tuple[str | None, str, str]]:
+        self._check_id(request_id, _REQUEST_ID, "request_id")
+        with self._connect() as connection:
+            rows = connection.execute("SELECT from_state, to_state, reason FROM turn_events WHERE request_id = ? ORDER BY seq", (request_id,)).fetchall()
+        return [(row["from_state"], row["to_state"], row["reason"]) for row in rows]
+
+    def purge_terminal_before(self, cutoff: datetime) -> int:
+        """Retention: delete the TERMINAL turns (and their log) that ended before ``cutoff``.  Live turns are never deleted
+        (the triggers refuse).  Returns how many turns were deleted.
+
+        The retention window IS the idempotency window: once a turn is purged its ``request_id`` can be accepted as new.
+        ``cutoff`` must be timezone-aware (a naive one is refused)."""
+
+        if cutoff.tzinfo is None:
+            raise ChatTurnRefusal("REQUEST_INVALID", "the retention cutoff must be timezone-aware")
+        stamp = cutoff.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        def work(connection: sqlite3.Connection) -> int:
+            ids = [row["request_id"] for row in connection.execute("SELECT request_id FROM turns WHERE terminal_utc IS NOT NULL AND terminal_utc < ?", (stamp,))]
+            for request_id in ids:
+                connection.execute("DELETE FROM turn_events WHERE request_id = ?", (request_id,))
+                connection.execute("DELETE FROM turns WHERE request_id = ?", (request_id,))
+            return len(ids)
+
+        return self._locked(work)  # type: ignore[return-value]
+
+
+__all__ = ["ChatTurn", "ChatTurnRefusal", "ChatTurnStore", "TurnState", "TERMINAL", "TRANSITIONS"]
