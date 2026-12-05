@@ -43,6 +43,7 @@ PATH_FIELDS = (
     ("state_wal", "directory"),
     ("subject_history", "path"),
     ("chat_log", "path"),
+    ("chat_turns", "path"),
     ("r18", "target_path"),
 )
 
@@ -78,6 +79,7 @@ def test_example_preserves_base_settings_and_uses_absolute_paths() -> None:
     )
     assert typed.agent_state.path == STATE_ROOT / "agent_state.json"
     assert typed.chat_log.path == STATE_ROOT / "chat_log/chat_log.sqlite3"
+    assert typed.chat_turns.path == STATE_ROOT / "chat_turns/chat_turns.sqlite3" and typed.chat_turns.enabled is False
     assert typed.adapter_registry.eval_sets == [READ_ONLY_EVAL]
     assert typed.sleep.dream_dataset_path == STATE_ROOT / "dreams/dream_dataset.jsonl"
     assert typed.qlora.output_dir == STATE_ROOT / "adapters"

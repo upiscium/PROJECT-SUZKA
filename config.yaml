@@ -133,6 +133,14 @@ chat_log:
   # read by the runtime, prompts, memory or learning.
   path: .suzka/private/chat_log/chat_log.sqlite3
 
+# R23 (#546): durable asynchronous chat turns (POST /api/chat/turns and friends).
+# OFF by default; the synchronous POST /api/chat is unchanged either way.  The
+# index holds ids, states and digests only (no message or reply text).
+chat_turns:
+  enabled: false
+  path: .suzka/private/chat_turns/chat_turns.sqlite3
+  retention_days: 30
+
 # IP-9 (#376): the subject.history R07 participant. Enabling it adopts a
 # five-participant baseline at the next clean startup; adoption is one-way.
 subject_history:
