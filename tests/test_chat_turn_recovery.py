@@ -297,3 +297,20 @@ def test_a_turn_completed_at_start_up_without_a_named_episode_is_completed_witho
     commit(value, item)  # the kit's participant is not memory.episodic
     assert settle_from_journal(store, value.inspect()).completed == ("no-memory",)
     assert store.get("no-memory").episode_id is None  # type: ignore[union-attr]
+
+
+def test_a_turn_in_the_reconciled_bucket_is_completed_with_its_derived_episode_id(tmp_path: Path) -> None:
+    from suzka.memory.episodic_participant import MEMORY_EPISODIC_PARTICIPANT_ID, episodic_episode_id
+
+    store = turns(tmp_path)
+    event_id, transaction_id = str(uuid.uuid4()), str(uuid.uuid4())
+    store.accept("reconciled", digest("r"))
+    store.start("reconciled", 1, event_id)
+    store.prepare("reconciled", 1, transaction_id)
+    operation_digest = hashlib.sha256(b"op").hexdigest()
+    transaction = SimpleNamespace(transaction_id=transaction_id, event_id=event_id, kind=SimpleNamespace(value="event_mutation"),
+                                  required_participants=(SimpleNamespace(participant_id=MEMORY_EPISODIC_PARTICIPANT_ID, operation_digest=operation_digest),))
+    inspection = fake_inspection()
+    inspection.reconciled_transactions = (transaction,)  # the runtime's recovery rolled it forward
+    assert settle_from_journal(store, inspection).completed == ("reconciled",)
+    assert store.get("reconciled").episode_id == episodic_episode_id(transaction_id, MEMORY_EPISODIC_PARTICIPANT_ID, operation_digest)  # type: ignore[union-attr]

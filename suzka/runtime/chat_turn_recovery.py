@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState
+from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState, is_episode_id
 from suzka.runtime.event_journal import EventFailureCategory, EventLifecycle
 
 
@@ -151,7 +151,8 @@ def _settle_one(store: ChatTurnStore, inspection: Any, turn: ChatTurn) -> str:
             if turn.cancel_requested:  # committed AND cancel-flagged: the index cannot say COMPLETED, and it must not say FAILED
                 return "conflicted"
             store.prepare(turn.request_id, turn.attempt, transaction_id)
-        store.complete(turn.request_id, turn.attempt, transaction_id, episode_id=_episode_id(inspection, transaction_id))
+        episode_id = _episode_id(inspection, transaction_id)  # the experience id is not derivable here: a start-up completion leaves it out
+        store.complete(turn.request_id, turn.attempt, transaction_id, episode_id=episode_id if is_episode_id(episode_id) else None)
         return "completed"
     if outcome is JournalOutcome.NOT_COMMITTED:
         store.fail(turn.request_id, turn.attempt, _failure_reason(turn, inspection), journal_confirmed=True)  # the Journal said NOT_COMMITTED

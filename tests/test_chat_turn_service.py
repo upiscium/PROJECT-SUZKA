@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+import uuid
 from typing import Any, Callable
 
 import pytest
@@ -50,7 +51,7 @@ class FakeMainLoop:
 
 class Rig:
     def __init__(self, tmp_path: Path, capacity: int = 8, journal_outcome: Callable[[Any], JournalOutcome] | None = None,
-                 public: Callable[[Any], object] | None = None) -> None:
+                 public: Callable[[Any], object] | None = None, episode_id_of: Callable[[Any], str | None] | None = None) -> None:
         self.runtime = AgentRuntime(capacity)
         self.failures: list[object] = []
 
@@ -68,7 +69,7 @@ class Rig:
         self.runtime.start()
         self.store = ChatTurnStore(tmp_path / "turns.sqlite3")
         self.loop = FakeMainLoop()
-        self.service = ChatTurnService(self.store, self.runtime, self.loop, journal_outcome=journal_outcome)
+        self.service = ChatTurnService(self.store, self.runtime, self.loop, journal_outcome=journal_outcome, episode_id_of=episode_id_of)
 
     def wait_state(self, request_id: str, *states: TurnState, timeout: float = 10.0) -> Any:
         end = time.monotonic() + timeout
@@ -433,3 +434,60 @@ def test_the_hook_does_not_run_for_a_cancelled_or_failed_turn(rig: Rig) -> None:
     rig.wait_state("cut", TurnState.CANCELLED)
     time.sleep(0.1)
     assert seen == []
+
+
+def test_one_unexpected_id_is_left_out_without_taking_the_valid_one_with_it(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, public=lambda _value: SimpleNamespace(episode_id=EPISODE, experience_id="experience-not-an-id"))
+    try:
+        rig.service.submit("half", "hi")
+        done = rig.wait_state("half", TurnState.COMPLETED)
+        assert done.episode_id == EPISODE and done.experience_id is None
+    finally:
+        rig.close()
+
+
+def test_the_real_derived_ids_are_accepted(tmp_path: Path) -> None:
+    from suzka.memory.episodic_participant import MEMORY_EPISODIC_PARTICIPANT_ID, episodic_episode_id
+    from suzka.memory.experience_participant import experience_id_for_event
+
+    transaction = str(uuid.uuid4())
+    episode = episodic_episode_id(transaction, MEMORY_EPISODIC_PARTICIPANT_ID, "a" * 64)
+    experience = experience_id_for_event(str(uuid.uuid4()), 7)
+    rig = Rig(tmp_path, public=lambda _value: SimpleNamespace(episode_id=episode, experience_id=experience))
+    try:
+        rig.service.submit("real", "hi")
+        done = rig.wait_state("real", TurnState.COMPLETED)
+        assert (done.episode_id, done.experience_id) == (episode, experience)  # the forms the memory participants really produce
+    finally:
+        rig.close()
+
+
+def test_status_does_not_repair_a_turn_whose_own_callback_is_still_to_come_and_repairs_the_rest_with_the_episode_id(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, journal_outcome=lambda turn: JournalOutcome.COMMITTED, episode_id_of=lambda turn: EPISODE)
+    try:
+        for name in ("pending", "orphan"):
+            rig.store.accept(name, request_digest(name, None, None))
+            rig.store.start(name, 1, str(uuid.uuid4()))
+            rig.store.prepare(name, 1, str(uuid.uuid4()))
+        with rig.service._pending_lock:
+            rig.service._pending.add(("pending", 1))  # its runtime future has not settled in this process
+        assert rig.service.status("pending").state is TurnState.PREPARED  # the callback will complete it, WITH the result ids
+        repaired = rig.service.status("orphan")  # no pending future: the Journal's word repairs it, with the derived episode id
+        assert repaired.state is TurnState.COMPLETED and repaired.episode_id == EPISODE and repaired.experience_id is None
+        with rig.service._pending_lock:
+            rig.service._pending.discard(("pending", 1))
+        assert rig.service.status("pending").state is TurnState.COMPLETED  # once nothing is pending it is repaired like any other
+    finally:
+        rig.close()
+
+
+def test_a_wrong_form_episode_id_from_the_repair_hook_is_left_out(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, journal_outcome=lambda turn: JournalOutcome.COMMITTED, episode_id_of=lambda turn: "garbage")
+    try:
+        rig.store.accept("x", request_digest("x", None, None))
+        rig.store.start("x", 1, str(uuid.uuid4()))
+        rig.store.prepare("x", 1, str(uuid.uuid4()))
+        done = rig.service.status("x")
+        assert done.state is TurnState.COMPLETED and done.episode_id is None  # type: ignore[union-attr]
+    finally:
+        rig.close()

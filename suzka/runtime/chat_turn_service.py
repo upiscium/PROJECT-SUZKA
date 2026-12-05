@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping
 import hashlib
 import json
 import logging
+import threading
 from typing import Any
 
 from suzka.runtime.agent_runtime import (
@@ -40,7 +41,7 @@ from suzka.runtime.agent_runtime import (
 )
 from suzka.runtime.chat_context import ChatContextSelectors
 from suzka.runtime.chat_turn_recovery import JournalOutcome
-from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState
+from suzka.runtime.chat_turn_store import ChatTurn, ChatTurnRefusal, ChatTurnStore, TurnState, is_episode_id, is_experience_id
 from suzka.runtime.transaction_coordinator import TransactionCoordinator
 
 LOGGER = logging.getLogger(__name__)
@@ -66,11 +67,15 @@ def request_digest(message: str, selectors: ChatContextSelectors | None, scope: 
 
 class ChatTurnService:
     def __init__(self, store: ChatTurnStore, runtime: AgentRuntime, main_loop: Any, *,
-                 journal_outcome: Callable[[ChatTurn], JournalOutcome] | None = None) -> None:
+                 journal_outcome: Callable[[ChatTurn], JournalOutcome] | None = None,
+                 episode_id_of: Callable[[ChatTurn], str | None] | None = None) -> None:
         self.store = store
         self.runtime = runtime
         self.main_loop = main_loop
         self._journal_outcome = journal_outcome
+        self._episode_id_of = episode_id_of  # the episode a COMMITTED turn made, for a repair that has no public result
+        self._pending: set[tuple[str, int]] = set()  # attempts whose runtime future has not settled in THIS process
+        self._pending_lock = threading.Lock()
 
     # ------------------------------------------------------------------ the client's three actions
 
@@ -81,7 +86,8 @@ class ChatTurnService:
         already known (live, COMPLETED or CANCELLED).  A runtime that cannot take the event (queue full, stopping, durability)
         fails the attempt as ADMISSION_REFUSED (a resend then starts the next attempt) and re-raises for the caller to map.
         ``on_completed(turn, public_result)`` runs once, on the runtime's worker thread, right after the turn is recorded
-        COMPLETED in THIS process (the transcript write and the R16 hook of the synchronous route belong here).  It never
+        COMPLETED in THIS process (the transcript write and the R16 hook of the synchronous route belong here).  It must
+        not block on another runtime future (it runs on the worker that would have to serve it).  It never
         runs for a turn that was completed by a later start-up pass, and a failure in it is logged, never raised.
 
         (Between ``accept`` and ``runtime.submit`` the turn is QUEUED with no handler yet: a concurrent resend sees ``started``
@@ -90,31 +96,46 @@ class ChatTurnService:
         turn, created = self.store.accept(request_id, request_digest(message, selectors, scope))
         if not created:
             return turn, False
+        with self._pending_lock:
+            self._pending.add((request_id, turn.attempt))
         try:
             future = self.runtime.submit(AgentEventType.CHAT, AgentEventSource.API_CHAT, self._handler(request_id, turn.attempt, message, selectors))
-        except _ADMISSION_ERRORS:
-            try:
-                self.store.fail(request_id, turn.attempt, "ADMISSION_REFUSED")  # still QUEUED: it never ran
-            except ChatTurnRefusal:
-                pass  # cancelled in the meantime (final already) or the row moved: the caller still gets the admission error
-            except Exception:  # noqa: BLE001 - a store problem must not hide the runtime's refusal
-                LOGGER.warning("chat turn %s: the refusal could not be recorded", request_id)
-            raise
+        except BaseException as refused:
+            with self._pending_lock:
+                self._pending.discard((request_id, turn.attempt))
+            if isinstance(refused, _ADMISSION_ERRORS):
+                self._record_refusal(request_id, turn.attempt)
+            raise  # always the runtime's own error: nothing here can replace it
         future.add_done_callback(lambda done: self._settle(request_id, turn.attempt, done, on_completed))
         return turn, True
+
+    def _record_refusal(self, request_id: str, attempt: int) -> None:
+        try:
+            self.store.fail(request_id, attempt, "ADMISSION_REFUSED")  # still QUEUED: it never ran
+        except ChatTurnRefusal:
+            pass  # cancelled in the meantime (final already) or the row moved: the caller still gets the admission error
+        except Exception:  # noqa: BLE001 - a store problem must not hide the runtime's refusal
+            LOGGER.warning("chat turn %s: the refusal could not be recorded", request_id)
 
     def status(self, request_id: str) -> ChatTurn | None:
         """The turn as the index has it.  A PREPARED turn is first checked against the Journal (when a ``journal_outcome`` was
         given): a commit whose ``complete`` could not be recorded (or a transaction that aborted) is repaired here, not only at
-        the next start-up.  OPEN and UNKNOWN stay as they are."""
+        the next start-up.  OPEN and UNKNOWN stay as they are.  A turn whose future is still pending in THIS process is never
+        repaired here: its callback records the completion together with the ids of the result, and a completion recorded
+        first would lose them for good (a COMPLETED row is final).  A repair has no public result, so it records the
+        episode id only if ``episode_id_of`` names it (the experience id is then left out)."""
 
         turn = self.store.get(request_id)
         if turn is None or turn.state is not TurnState.PREPARED or self._journal_outcome is None or turn.transaction_id is None:
             return turn
+        with self._pending_lock:
+            if (request_id, turn.attempt) in self._pending:
+                return turn  # this process's own future has not settled: its callback completes the turn WITH the result ids
         try:
             outcome = self._journal_outcome(turn)
             if outcome is JournalOutcome.COMMITTED:
-                return self.store.complete(request_id, turn.attempt, turn.transaction_id)
+                episode_id = None if self._episode_id_of is None else self._episode_id_of(turn)
+                return self.store.complete(request_id, turn.attempt, turn.transaction_id, episode_id=episode_id if is_episode_id(episode_id) else None)
             if outcome is JournalOutcome.NOT_COMMITTED:
                 return self.store.fail(request_id, turn.attempt, "ABORTED", journal_confirmed=True)
         except Exception as error:  # noqa: BLE001 - reading status never fails because the repair did
@@ -166,6 +187,9 @@ class ChatTurnService:
             self._record(request_id, attempt, future, on_completed)
         except Exception as error:  # noqa: BLE001 - a callback must not raise; the start-up settle repairs what this could not
             LOGGER.warning("chat turn %s not settled (%s); the start-up pass will", request_id, type(error).__name__)
+        finally:
+            with self._pending_lock:
+                self._pending.discard((request_id, attempt))
 
     def _record(self, request_id: str, attempt: int, future: Any, on_completed: Callable[[ChatTurn, Any], None] | None) -> None:
         if not future.done():  # a done-callback only gets finished futures; never block the worker on one that is not
@@ -193,12 +217,15 @@ class ChatTurnService:
             return
         public = getattr(outcome, "value", None)
         episode_id, experience_id = getattr(public, "episode_id", None), getattr(public, "experience_id", None)
-        try:  # the ids of what the turn committed (never text); an id of an unexpected form is left out, not trusted
-            done = self.store.complete(request_id, attempt, turn.transaction_id, episode_id=episode_id, experience_id=experience_id)
-        except ChatTurnRefusal as refusal:
-            if refusal.code != "REQUEST_INVALID":
-                raise
-            done = self.store.complete(request_id, attempt, turn.transaction_id)
+        # The ids of what the turn committed (never text).  Each is checked here; one of an unexpected form is left out and
+        # logged, so it can neither block the completion nor take a valid sibling down with it.
+        if episode_id is not None and not is_episode_id(episode_id):
+            LOGGER.warning("chat turn %s: the result's episode id has an unexpected form; recorded without it", request_id)
+            episode_id = None
+        if experience_id is not None and not is_experience_id(experience_id):
+            LOGGER.warning("chat turn %s: the result's experience id has an unexpected form; recorded without it", request_id)
+            experience_id = None
+        done = self.store.complete(request_id, attempt, turn.transaction_id, episode_id=episode_id, experience_id=experience_id)
         if on_completed is not None:
             try:
                 on_completed(done, public)

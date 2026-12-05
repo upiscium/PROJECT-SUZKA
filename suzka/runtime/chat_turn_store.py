@@ -202,6 +202,14 @@ def _reference_schema() -> dict[str, str]:
     return _REFERENCE
 
 
+def is_episode_id(value: object) -> bool:
+    return type(value) is str and _EPISODE_ID.fullmatch(value) is not None
+
+
+def is_experience_id(value: object) -> bool:
+    return type(value) is str and _EXPERIENCE_ID.fullmatch(value) is not None
+
+
 class ChatTurnStore:
     """The turn index.  Every method opens, uses and closes its own connection (no state shared between threads)."""
 
@@ -545,4 +553,4 @@ class ChatTurnStore:
         return self._locked(work)  # type: ignore[return-value]
 
 
-__all__ = ["ChatTurn", "ChatTurnRefusal", "ChatTurnStore", "TurnState", "TERMINAL", "TRANSITIONS"]
+__all__ = ["ChatTurn", "ChatTurnRefusal", "ChatTurnStore", "TurnState", "TERMINAL", "TRANSITIONS", "is_episode_id", "is_experience_id"]
