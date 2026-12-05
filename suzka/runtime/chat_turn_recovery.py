@@ -121,7 +121,7 @@ def _settle_one(store: ChatTurnStore, inspection: Any, turn: ChatTurn) -> str:
     if turn.state is TurnState.QUEUED:
         # Its handler never started: the handler binds the event (``store.start``) BEFORE it can reach a commit, so a
         # QUEUED row has no commit behind it, and it has no event id to look up anyway.
-        store.fail(turn.request_id, "INTERRUPTED")
+        store.fail(turn.request_id, turn.attempt, "INTERRUPTED")
         return "failed"
     outcome = journal_outcome(inspection, event_id=turn.event_id, transaction_id=turn.transaction_id)
     if outcome is JournalOutcome.COMMITTED:
@@ -131,11 +131,11 @@ def _settle_one(store: ChatTurnStore, inspection: Any, turn: ChatTurn) -> str:
         if turn.state is TurnState.RUNNING:
             if turn.cancel_requested:  # committed AND cancel-flagged: the index cannot say COMPLETED, and it must not say FAILED
                 return "conflicted"
-            store.prepare(turn.request_id, transaction_id)
-        store.complete(turn.request_id, transaction_id)
+            store.prepare(turn.request_id, turn.attempt, transaction_id)
+        store.complete(turn.request_id, turn.attempt, transaction_id)
         return "completed"
     if outcome is JournalOutcome.NOT_COMMITTED:
-        store.fail(turn.request_id, _failure_reason(turn, inspection))
+        store.fail(turn.request_id, turn.attempt, _failure_reason(turn, inspection), journal_confirmed=True)  # the Journal said NOT_COMMITTED
         return "failed"
     return "open" if outcome is JournalOutcome.OPEN else "unknown"
 

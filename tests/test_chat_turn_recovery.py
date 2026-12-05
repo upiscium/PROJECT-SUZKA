@@ -32,8 +32,8 @@ def prepared_turn(store: ChatTurnStore, name: str, item: object) -> str:
 
     transaction_id = TransactionCoordinator.derive_transaction_id(item, TransactionKind.EVENT_MUTATION)  # type: ignore[arg-type]
     store.accept(name, digest(name))
-    store.start(name, item.event_id)  # type: ignore[attr-defined]
-    store.prepare(name, transaction_id)
+    store.start(name, 1, item.event_id)  # type: ignore[attr-defined]
+    store.prepare(name, 1, transaction_id)
     return transaction_id
 
 
@@ -100,7 +100,7 @@ def test_a_failed_handler_fails_a_running_turn_with_that_reason(tmp_path: Path) 
     item = event("handler-failed", 1)
     start(value, item)
     store.accept("handler-failed", digest("h"))
-    store.start("handler-failed", item.event_id)
+    store.start("handler-failed", 1, item.event_id)
     value.append_failed(item, 0, HASH_0)
     report = settle_from_journal(store, value.inspect())
     assert report.failed == ("handler-failed",)
@@ -113,7 +113,7 @@ def test_a_committed_turn_the_index_never_saw_prepared_is_prepared_then_complete
     item = event("late-index", 1)
     start(value, item)
     store.accept("late-index", digest("l"))
-    store.start("late-index", item.event_id)  # RUNNING; the crash came before store.prepare
+    store.start("late-index", 1, item.event_id)  # RUNNING; the crash came before store.prepare
     commit(value, item)
     report = settle_from_journal(store, value.inspect())
     assert report.completed == ("late-index",)
@@ -125,7 +125,7 @@ def test_a_committed_turn_the_index_never_saw_prepared_is_prepared_then_complete
 def test_a_turn_the_journal_does_not_know_is_reported_and_left_alone(tmp_path: Path) -> None:
     value, store = journal(tmp_path / "events.jsonl"), turns(tmp_path)
     store.accept("ghost", digest("g"))
-    store.start("ghost", str(uuid.uuid4()))
+    store.start("ghost", 1, str(uuid.uuid4()))
     report = settle_from_journal(store, value.inspect())
     assert report.unknown == ("ghost",) and report.completed == report.failed == report.open == ()
     assert store.get("ghost").state is TurnState.RUNNING  # type: ignore[union-attr]  # neither completed nor failed: nobody guesses
@@ -174,7 +174,7 @@ def test_a_committed_turn_with_a_pending_cancel_is_reported_not_failed_and_the_o
     item = event("cancelled-late", 1)
     start(value, item)
     store.accept("cancelled-late", digest("c"))
-    store.start("cancelled-late", item.event_id)
+    store.start("cancelled-late", 1, item.event_id)
     store.request_cancel("cancelled-late")  # the cancel arrived, and then the turn committed anyway
     commit(value, item)
     store.accept("bystander", digest("b"))  # QUEUED, after it in the order
@@ -193,10 +193,10 @@ def test_one_turns_store_refusal_does_not_stop_the_rest(tmp_path: Path) -> None:
     commit(value, second)
     real_fail = store.fail
 
-    def refusing(request_id: str, reason: str):  # type: ignore[no-untyped-def]
+    def refusing(request_id: str, attempt: int, reason: str, **kwargs: object):  # type: ignore[no-untyped-def]
         if request_id == "first":
             raise ChatTurnRefusal("ILLEGAL_TRANSITION", "simulated")
-        return real_fail(request_id, reason)
+        return real_fail(request_id, attempt, reason, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(store, "fail", refusing)
@@ -245,8 +245,26 @@ def test_a_prepared_turn_whose_event_completed_but_whose_transaction_left_the_sn
     event_id = str(uuid.uuid4())
     transaction_id = str(uuid.uuid4())
     store.accept("old", digest("o"))
-    store.start("old", event_id)
-    store.prepare("old", transaction_id)
+    store.start("old", 1, event_id)
+    store.prepare("old", 1, transaction_id)
     inspection = fake_inspection(record(EventLifecycle.COMPLETED, event_id))  # the transaction itself was archived
     report = settle_from_journal(store, inspection)
     assert report.completed == ("old",) and store.get("old").state is TurnState.COMPLETED  # type: ignore[union-attr]
+
+
+def test_settling_a_second_attempt_acts_on_that_attempt_and_leaves_the_failed_first_alone(tmp_path: Path) -> None:
+    value, store = journal(tmp_path / "events.jsonl"), turns(tmp_path)
+    store.accept("retried", digest("r"))
+    store.fail("retried", 1, "INTERRUPTED")  # attempt 1 never ran
+    store.accept("retried", digest("r"))  # attempt 2
+    item = event("retried-2", 1)
+    start(value, item)
+    transaction_id = TransactionCoordinator.derive_transaction_id(item, TransactionKind.EVENT_MUTATION)
+    store.start("retried", 2, item.event_id)
+    store.prepare("retried", 2, transaction_id)
+    commit(value, item)
+    report = settle_from_journal(store, value.inspect())
+    assert report.completed == ("retried",)
+    done = store.get("retried")
+    assert done is not None and (done.attempt, done.state) == (2, TurnState.COMPLETED)
+    assert store.events("retried", 1)[-1] == ("QUEUED", "FAILED", "INTERRUPTED")  # attempt 1 stays as it ended
