@@ -125,14 +125,19 @@ def _agency_by_type(record: EvaluationRecord) -> str:
         return ""
     if record.suite_sha256 != suite.sha256:
         return ""
+
+    def kind(case_id: str) -> str:
+        parts = case_id.split("-")
+        return parts[1] if len(parts) >= 3 else "?"
+
     totals: dict[str, int] = {}
     for case_id, _prompt in suite.agency:
-        totals[case_id.split("-")[1]] = totals.get(case_id.split("-")[1], 0) + 1
+        totals[kind(case_id)] = totals.get(kind(case_id), 0) + 1
     parts = []
-    for kind, total in totals.items():
-        base = sum(1 for case in record.baseline.questions if case.split("-")[1] == kind)
-        cand = sum(1 for case in record.candidate.questions if case.split("-")[1] == kind)
-        parts.append(f"{kind} {base}->{cand}/{total}")
+    for name, total in totals.items():
+        base = sum(1 for case in record.baseline.questions if kind(case) == name)
+        cand = sum(1 for case in record.candidate.questions if kind(case) == name)
+        parts.append(f"{name} {base}->{cand}/{total}")
     return "  by type (questions baseline->candidate): " + ", ".join(parts)
 
 
