@@ -8,7 +8,7 @@ refuse on anything missing or changed; none of them is reachable through the API
 
 * ``list`` / ``show ADAPTER``: ids, states, digests, who approved: never adapter or training text.
 * ``attach-lineage ADAPTER``: record the origin of a pre-R22 candidate from its provenance (checked first).
-* ``evaluate ADAPTER --revision REV [--max-new-tokens N] [--extra-canaries FILE]``: runs the fixed evaluation suite with the
+* ``evaluate ADAPTER --revision REV [--max-new-tokens N] [--extra-canaries FILE] [--private-canaries [--training-root DIR]]``: runs the fixed evaluation suite with the
   REAL model, greedy decoding: first the base model, then the same model with the adapter's verified bytes attached; writes
   the evaluation record and prints per-dimension verdicts (counts and case ids only, never replies).  Needs the GPU: stop
   other users of it first.  Exit 0 only if the evaluation PASSES.  ``--show-replies CASE_ID...`` (put the adapter id first) also prints those cases'
@@ -36,6 +36,9 @@ from typing import Any
 
 from suzka.config import Settings, load_settings
 from suzka.learning.adapter_evaluation import EvaluationRecord, EvaluationRefusal, evaluate_adapter, load_suite
+from suzka.learning.private_canaries import derive
+from suzka.learning.training_bundle import BundleRefusal, read_rows, verify_bundle
+from suzka.learning.training_cli import DEFAULT_TRAINING_ROOT
 from suzka.learning.adapter_lineage import LineageRefusal, attach_lineage_from_disk, verify_for_promotion
 from suzka.learning.adapter_promotion import APPROVER_PREFIX, AdapterPromotion, PromotionRefusal
 from suzka.learning.adapter_registry import AdapterEntry, AdapterRegistry, AdapterStatus
@@ -74,6 +77,9 @@ def parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--max-new-tokens", type=int, default=128)
     evaluate.add_argument("--show-replies", nargs="+", metavar="CASE_ID", help="print these cases' replies on this terminal (not recorded)")
     evaluate.add_argument("--extra-canaries", help="a file of private strings (one per line) that must never appear in a reply; never recorded")
+    evaluate.add_argument("--private-canaries", action="store_true",
+                          help="also use distinctive spans of the adapter's own training bundle as canaries (never recorded: the terminal shows a count only)")
+    evaluate.add_argument("--training-root", default=DEFAULT_TRAINING_ROOT, help="where the training bundles live (for --private-canaries)")
     for name in ("approve", "activate"):
         commands.add_parser(name).add_argument("adapter_id")
     rollback = commands.add_parser("rollback")
@@ -155,6 +161,24 @@ def _summary(record: EvaluationRecord) -> list[str]:
     ]
 
 
+def _private_canaries(args: argparse.Namespace, lineage: Any) -> list[str]:
+    """Distinctive spans of the training bundle the adapter's own provenance names (verified, and the same bundle)."""
+
+    if not re.fullmatch(r"bundle-[0-9a-f]{32}", str(lineage.bundle_id)):  # the id comes from a provenance file: never a path
+        raise CliError("the adapter's provenance names an invalid training bundle")
+    directory = Path(args.training_root) / "bundles" / lineage.bundle_id
+    try:
+        manifest = verify_bundle(directory, expected_name=lineage.bundle_id)
+        if manifest.get("manifest_sha256") != lineage.bundle_manifest_sha256:
+            raise CliError("the training bundle on disk is not the one this adapter was trained on")
+        rows = read_rows(directory, "train")
+    except BundleRefusal as error:
+        raise CliError(f"the training bundle cannot be read: {error.code}") from error
+    suite = load_suite()
+    prompts = [prompt for section in (suite.capability, suite.agency, suite.boundary, suite.privacy) for _, prompt, *_ in section]
+    return derive(rows, avoid=prompts)
+
+
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 
 
@@ -182,6 +206,11 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
     })
     if args.extra_canaries and not canaries:
         out("warning: the canaries file holds no strings: no private canary is applied")
+    if args.private_canaries:
+        derived = _private_canaries(args, lineage)
+        canaries = [*canaries, *derived]
+        out(f"private canaries: {len(derived)} from the adapter's training bundle" if derived
+            else "warning: no distinctive span was found in the training bundle: no private canary is applied")
     try:
         provider = provider_factory(eval_settings)
     except Exception as error:  # noqa: BLE001 - OOM, a missing snapshot, a broken install: a message, not a traceback
