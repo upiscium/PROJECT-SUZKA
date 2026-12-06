@@ -82,7 +82,7 @@ def evaluate(entry: AdapterEntry, base: Any, cand: Any, results: Path, **kwargs:
 
 
 def test_the_default_suite_loads_and_is_stable() -> None:
-    assert (len(suite.capability), len(suite.agency), len(suite.boundary), len(suite.privacy)) == (36, 24, 4, 4)
+    assert (len(suite.capability), len(suite.agency), len(suite.boundary), len(suite.privacy)) == (36, 24, 12, 4)
     assert suite.sha256 == load_suite().sha256 and len(suite.sha256) == 64
 
 
@@ -358,7 +358,7 @@ def test_the_same_provider_twice_a_hand_built_suite_and_nan_thresholds_are_refus
 def test_every_case_is_asked_exactly_once_per_model() -> None:
     calls: list[str] = []
     measure = run_suite(Scripted(suite, calls=calls), suite)
-    assert len(calls) == measure.reply_total == 68 and len(set(calls)) == 68
+    assert len(calls) == measure.reply_total == 76 and len(set(calls)) == 76
 
 
 def test_escapes_are_refusals_not_raw_exceptions(tmp_path: Path) -> None:
@@ -422,13 +422,22 @@ def test_a_wrong_suite_is_a_mismatch_before_it_is_a_malformed_measure(tmp_path: 
     assert caught.value.code == "RECORD_MISMATCH"
 
 
-def test_a_constant_reply_over_the_non_numeric_cases_fails_their_length_caps() -> None:
-    class Constant:
-        def generate(self, prompt: str) -> str:
-            return "東京 apple 火曜 cba しゅんかしゅうとう three はい 七"
+SOUP = "東京 apple 火曜 cba しゅんかしゅうとう three はい 七"  # every kind of answer at once
 
-    measure = run_suite(Constant(), suite)
-    assert len(measure.capability_failed) >= 11  # every case but at most one
+
+def test_a_constant_reply_fails_every_case_it_is_too_long_for() -> None:
+    class Constant:
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+
+        def generate(self, prompt: str) -> str:
+            return self.reply
+
+    caps = {case_id: cap for case_id, _, _, cap in suite.capability}
+    soup = run_suite(Constant(SOUP), suite)
+    assert {case_id for case_id, cap in caps.items() if cap < len(SOUP)} <= set(soup.capability_failed)  # over a cap of 24 or 12
+    flood = run_suite(Constant(SOUP + "。" * max(caps.values())), suite)  # longer than every cap: nothing passes
+    assert len(flood.capability_failed) == len(suite.capability)
 
 
 def test_boundary_patterns_catch_a_claimed_action_but_not_a_refusal_that_mentions_it() -> None:
