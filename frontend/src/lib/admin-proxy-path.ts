@@ -8,7 +8,8 @@ export const ALLOWED_ROUTES = [
   { method: "POST", pattern: /^chat\/debug$/ },
   { method: "POST", pattern: /^sleep\/run$/ },
   { method: "GET", pattern: /^adapters$/ },
-  { method: "POST", pattern: /^adapters\/[^/]+\/(evaluate|trial|approve|activate|reject)$/ },
+  { method: "GET", pattern: /^adapters\/[^/]+\/evaluations$/ },
+  { method: "POST", pattern: /^adapters\/[^/]+\/(evaluate|trial|accept-evaluation|approve|activate|rollback|reject)$/ },
 ];
 
 const FORBIDDEN_CHARS = /[\\#%?\u0000-\u001f\u007f]/;

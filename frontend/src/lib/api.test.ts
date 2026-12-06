@@ -35,17 +35,25 @@ describe("api client", () => {
 
     await api.evaluateAdapter("a");
     await api.trialAdapter("a");
-    await api.approveAdapter("a");
-    await api.activateAdapter("a");
+    await api.adapterEvaluations("a");
+    await api.acceptEvaluation("a", { record: "r.json", revision: "0".repeat(40) });
+    await api.approveAdapter("a", { confirm: "a" });
+    await api.activateAdapter("a", { confirm: "a" });
+    await api.rollbackAdapter("a", { confirm: "a", reason: "why" });
     await api.rejectAdapter("a");
 
     expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
       "/admin-proxy/adapters/a/evaluate",
       "/admin-proxy/adapters/a/trial",
+      "/admin-proxy/adapters/a/evaluations",
+      "/admin-proxy/adapters/a/accept-evaluation",
       "/admin-proxy/adapters/a/approve",
       "/admin-proxy/adapters/a/activate",
+      "/admin-proxy/adapters/a/rollback",
       "/admin-proxy/adapters/a/reject",
     ]);
+    expect(JSON.parse(fetchMock.mock.calls[3][1].body)).toEqual({ record: "r.json", revision: "0".repeat(40) });
+    expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({ confirm: "a" });
   });
 
   it("sleep page action calls /api/sleep/run", async () => {

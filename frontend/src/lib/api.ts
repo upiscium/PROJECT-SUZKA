@@ -74,7 +74,16 @@ export type Adapter = {
   created_at: string;
   updated_at: string;
   notes: string;
+  provenance_sha256: string | null;
+  evaluation_sha256: string | null;
+  approved_by: string | null;
+  retired_reason: string | null;
 };
+
+export type AdapterEvaluationRecord = { record: string; overall: string; verdicts: Record<string, string>; record_sha256: string; base_model_revision: string };
+export type AdapterEvaluations = { adapter_id: string; records: AdapterEvaluationRecord[]; serving_revision: string | null };
+/** What the Adapter page sends: the server re-verifies everything; these only name a record and confirm the Human's intent. */
+export type AdapterActionBody = { revision?: string; confirm?: string; record?: string; reason?: string };
 
 export type AdapterListResponse = { adapters: Adapter[] };
 export type AdapterEvaluateResponse = { adapter_id: string; score: number; decision: string; result_path: string; status: string };
@@ -149,7 +158,10 @@ export const api = {
   adapters: () => adminRequest<AdapterListResponse>("/adapters"),
   evaluateAdapter: (adapterId: string, deterministic_score?: number) => adminRequest<AdapterEvaluateResponse>(`/adapters/${adapterId}/evaluate`, { method: "POST", body: JSON.stringify({ deterministic_score }) }),
   trialAdapter: (adapterId: string) => adminRequest<Adapter>(`/adapters/${adapterId}/trial`, { method: "POST" }),
-  approveAdapter: (adapterId: string) => adminRequest<Adapter>(`/adapters/${adapterId}/approve`, { method: "POST" }),
-  activateAdapter: (adapterId: string) => adminRequest<Adapter>(`/adapters/${adapterId}/activate`, { method: "POST" }),
+  adapterEvaluations: (adapterId: string) => adminRequest<AdapterEvaluations>(`/adapters/${adapterId}/evaluations`),
+  acceptEvaluation: (adapterId: string, body: AdapterActionBody) => adminRequest<Adapter>(`/adapters/${adapterId}/accept-evaluation`, { method: "POST", body: JSON.stringify(body) }),
+  approveAdapter: (adapterId: string, body: AdapterActionBody = {}) => adminRequest<Adapter>(`/adapters/${adapterId}/approve`, { method: "POST", body: JSON.stringify(body) }),
+  activateAdapter: (adapterId: string, body: AdapterActionBody = {}) => adminRequest<Adapter>(`/adapters/${adapterId}/activate`, { method: "POST", body: JSON.stringify(body) }),
+  rollbackAdapter: (adapterId: string, body: AdapterActionBody = {}) => adminRequest<Adapter>(`/adapters/${adapterId}/rollback`, { method: "POST", body: JSON.stringify(body) }),
   rejectAdapter: (adapterId: string) => adminRequest<Adapter>(`/adapters/${adapterId}/reject`, { method: "POST" }),
 };
