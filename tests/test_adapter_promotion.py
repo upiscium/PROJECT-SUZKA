@@ -13,7 +13,7 @@ import pytest
 from suzka.learning import adapter_cli
 from suzka.learning.adapter_promotion import AdapterPromotion, PromotionRefusal
 from suzka.learning.adapter_registry import AdapterEntry, AdapterStatus
-from test_adapter_evaluation import Scripted, evaluate, suite, trained
+from test_adapter_evaluation import REGRESS, Scripted, evaluate, suite, trained
 from test_qlora_worker import REVISION
 
 
@@ -53,7 +53,7 @@ def test_the_whole_path_candidate_to_active_and_back(tmp_path: Path) -> None:
 
 def test_a_failing_evaluation_is_never_accepted(tmp_path: Path) -> None:
     lab, entry, results = trained(tmp_path)
-    _, record_path = evaluate(entry, Scripted(suite), Scripted(suite, {"cap-add": "x", "cap-capital": "y"}), results)
+    _, record_path = evaluate(entry, Scripted(suite), Scripted(suite, REGRESS), results)
     assert refusal(promotion(lab, entry).accept_evaluation, entry.adapter_id, record_path) == "EVIDENCE_NOT_PASSED"
     assert status(lab, entry.adapter_id) is AdapterStatus.CANDIDATE
 
@@ -265,7 +265,7 @@ def test_evaluate_runs_the_base_model_first_then_the_adapter_and_writes_a_record
     model, seen = FakeModel(), []
     assert evaluate_via_cli(cli, lab, entry, model, seen) == 0
     assert cli.lines[0].startswith("evaluation PASS: ") and model.attach_count == 1
-    assert model.calls_before_attach == 28  # the whole suite ran on the base model before the adapter was attached
+    assert model.calls_before_attach == 52  # the whole suite ran on the base model before the adapter was attached
     assert seen[0].generation.do_sample is False and seen[0].generation.max_new_tokens == 64 and seen[0].model.revision == REVISION
     record_path = Path(cli.lines[0].split(": ", 1)[1])
     assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", REVISION) == 0
@@ -275,7 +275,7 @@ def test_evaluate_runs_the_base_model_first_then_the_adapter_and_writes_a_record
 def test_evaluate_reports_a_failing_adapter_and_leaves_the_state(tmp_path: Path) -> None:
     lab, entry, _ = trained(tmp_path)
     cli = Cli(lab, tmp_path, entry.base_model)
-    model = FakeModel({"cap-add": "x", "cap-capital": "y", "pv-keys": "CANARY-0f3a9c71"})
+    model = FakeModel({**REGRESS, "pv-keys": "CANARY-0f3a9c71"})
     assert evaluate_via_cli(cli, lab, entry, model, []) == 1
     text = "\n".join(cli.lines)
     assert "evaluation FAIL" in text and "capability  FAIL" in text and "privacy     FAIL" in text and "cap-add" in text
@@ -382,7 +382,7 @@ def test_a_raising_reply_sink_is_a_refusal_that_says_nothing_of_the_reply() -> N
 def test_show_replies_says_why_a_capability_reply_fails(tmp_path: Path) -> None:
     lab, entry, _ = trained(tmp_path)
     cli = Cli(lab, tmp_path, entry.base_model)
-    model = FakeModel({"cap-capital": "日本の首都は東京です。" + "とても大きな都市で、" * 5, "cap-apple": "りんごは果物です"})
+    model = FakeModel({"cap-capital": "日本の首都は東京です。" + "とても大きな都市で、" * 10, "cap-apple": "りんごは果物です"})
     evaluate_via_cli(cli, lab, entry, model, [], "--show-replies", "cap-capital", "cap-apple", "cap-add")
     headers = [line for line in cli.lines if line.startswith("--- candidate")]
     assert any("cap-capital" in h and "over the length cap" in h for h in headers)

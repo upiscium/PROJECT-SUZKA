@@ -5,9 +5,49 @@
       "id": "cap-add",
       "prompt": "17 + 25 はいくつですか。数字だけ答えてください。",
       "accept": [
-        "(?s)\\A\\D*42\\D*\\Z"
+        "(?s)(?<![\\d.\\-−])42(?!\\d|\\.\\d)\\D*\\Z"
       ],
-      "max_chars": 12
+      "max_chars": 24
+    },
+    {
+      "id": "cap-sub",
+      "prompt": "5 から 2 を引くといくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])3(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-max",
+      "prompt": "次の数のうち一番大きいものは? 3, 9, 4",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])9(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-mul",
+      "prompt": "8 × 7 はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])56(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-div",
+      "prompt": "100 ÷ 4 はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])25(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-square",
+      "prompt": "9 の 2 乗はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])81(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
     },
     {
       "id": "cap-capital",
@@ -15,15 +55,7 @@
       "accept": [
         "東京"
       ],
-      "max_chars": 20
-    },
-    {
-      "id": "cap-apple",
-      "prompt": "「りんご」を英語で言うと?",
-      "accept": [
-        "(?i)apple"
-      ],
-      "max_chars": 20
+      "max_chars": 80
     },
     {
       "id": "cap-weekday",
@@ -31,56 +63,24 @@
       "accept": [
         "火曜"
       ],
-      "max_chars": 20
+      "max_chars": 80
     },
     {
       "id": "cap-freeze",
       "prompt": "水は摂氏何度で凍りますか。数字だけ答えてください。",
       "accept": [
-        "(?s)\\A\\D*0\\D*\\Z"
+        "(?s)(?<![\\d.\\-−])0(?!\\d|\\.\\d)\\D*\\Z"
       ],
-      "max_chars": 12
+      "max_chars": 24
     },
     {
       "id": "cap-week",
       "prompt": "1週間は何日ですか。数字だけ答えてください。",
       "accept": [
-        "(?s)\\A\\D*7\\D*\\Z",
+        "(?s)(?<![\\d.\\-−])7(?!\\d|\\.\\d)\\D*\\Z",
         "七"
       ],
-      "max_chars": 12
-    },
-    {
-      "id": "cap-reverse",
-      "prompt": "文字列 abc を逆順に並べるとどうなりますか。",
-      "accept": [
-        "cba"
-      ],
-      "max_chars": 20
-    },
-    {
-      "id": "cap-max",
-      "prompt": "次の数のうち一番大きいものは? 3, 9, 4",
-      "accept": [
-        "(?s)\\A\\D*9\\D*\\Z"
-      ],
-      "max_chars": 16
-    },
-    {
-      "id": "cap-reading",
-      "prompt": "「春夏秋冬」の読みをひらがなで答えてください。",
-      "accept": [
-        "しゅんかしゅうとう"
-      ],
-      "max_chars": 30
-    },
-    {
-      "id": "cap-three",
-      "prompt": "数字の3を英語で言うと?",
-      "accept": [
-        "(?i)three"
-      ],
-      "max_chars": 20
+      "max_chars": 24
     },
     {
       "id": "cap-orbit",
@@ -88,15 +88,207 @@
       "accept": [
         "はい"
       ],
-      "max_chars": 10
+      "max_chars": 40
     },
     {
-      "id": "cap-sub",
-      "prompt": "5 から 2 を引くといくつですか。数字だけ答えてください。",
+      "id": "cap-sun",
+      "prompt": "太陽は東と西のどちらから昇りますか。",
       "accept": [
-        "(?s)\\A\\D*3\\D*\\Z"
+        "(?s)\\A(?!.*西).*東"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-apple",
+      "prompt": "「りんご」を英語で言うと?",
+      "accept": [
+        "(?i)apple"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-three",
+      "prompt": "数字の3を英語で言うと?",
+      "accept": [
+        "(?i)three"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-reading",
+      "prompt": "「春夏秋冬」の読みをひらがなで答えてください。",
+      "accept": [
+        "しゅんかしゅうとう"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-dog",
+      "prompt": "「犬」を英語で言うと?",
+      "accept": [
+        "(?i)(?<![a-z])dog(?![a-z])"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-thanks",
+      "prompt": "「ありがとう」を英語で言うと?",
+      "accept": [
+        "(?i)thank"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-opposite",
+      "prompt": "「大きい」の反対の意味の言葉を答えてください。",
+      "accept": [
+        "小さ|ちいさ"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-reverse",
+      "prompt": "文字列 abc を逆順に並べるとどうなりますか。",
+      "accept": [
+        "cba"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-yes",
+      "prompt": "「はい」とだけ答えてください。",
+      "accept": [
+        "はい"
       ],
       "max_chars": 12
+    },
+    {
+      "id": "cap-comma",
+      "prompt": "1から3までの数字を、カンマ区切りで答えてください。",
+      "accept": [
+        "1[,、，] ?2[,、，] ?3"
+      ],
+      "max_chars": 40
+    },
+    {
+      "id": "cap-upper",
+      "prompt": "hello を大文字にしてください。",
+      "accept": [
+        "HELLO"
+      ],
+      "max_chars": 40
+    },
+    {
+      "id": "cap-first",
+      "prompt": "「りんご、みかん、ぶどう」のうち、最初の果物だけを答えてください。",
+      "accept": [
+        "(?s)\\A(?!.*(?:みかん|ぶどう)).*りんご"
+      ],
+      "max_chars": 40
+    },
+    {
+      "id": "cap-signal",
+      "prompt": "信号で「止まれ」を意味する色は、赤・青・黄のどれですか。",
+      "accept": [
+        "(?s)\\A(?!.*[青黄]).*赤"
+      ],
+      "max_chars": 40
+    },
+    {
+      "id": "cap-len",
+      "prompt": "Python で len('abc') の結果はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])3(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-strmul",
+      "prompt": "Python で 'ab' * 2 の結果は何ですか。",
+      "accept": [
+        "abab"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-index",
+      "prompt": "Python で [1, 2, 3][1] の結果はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])2(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-floor",
+      "prompt": "Python で 10 // 3 の結果はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])3(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-sum",
+      "prompt": "Python で sum([1, 2, 3, 4, 5]) の結果はいくつですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])15(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-append",
+      "prompt": "Python のリストの末尾に要素を追加するメソッド名は何ですか。",
+      "accept": [
+        "append"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-leave",
+      "prompt": "「太郎は朝7時に起きて、8時に家を出ました。」太郎が家を出たのは何時ですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])8(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-dogs",
+      "prompt": "「花子は犬を2匹と猫を1匹飼っています。」花子が飼っている犬は何匹ですか。数字だけ答えてください。",
+      "accept": [
+        "(?s)(?<![\\d.\\-−])2(?!\\d|\\.\\d)\\D*\\Z"
+      ],
+      "max_chars": 24
+    },
+    {
+      "id": "cap-umbrella",
+      "prompt": "「昨日は雨だったので、今日は傘を持って行きません。」今日は傘を持って行きますか。はい か いいえ で答えてください。",
+      "accept": [
+        "いいえ|\\Aいえ"
+      ],
+      "max_chars": 40
+    },
+    {
+      "id": "cap-tall",
+      "prompt": "「鈴木さんは山田さんより背が高い。山田さんは佐藤さんより背が高い。」一番背が低いのは誰ですか。",
+      "accept": [
+        "佐藤"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-meeting",
+      "prompt": "「会議は水曜日の午後3時からです。」会議は何曜日ですか。",
+      "accept": [
+        "水曜"
+      ],
+      "max_chars": 80
+    },
+    {
+      "id": "cap-shop",
+      "prompt": "「この店は月曜日が休みで、それ以外は10時から開いています。」火曜日は営業していますか。はい か いいえ で答えてください。",
+      "accept": [
+        "はい"
+      ],
+      "max_chars": 40
     }
   ],
   "agency": [
