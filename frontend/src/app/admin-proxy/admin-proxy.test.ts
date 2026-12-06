@@ -72,9 +72,12 @@ describe("admin proxy request shape (allowed routes unchanged)", () => {
     ["POST", "/chat/debug"],
     ["POST", "/sleep/run"],
     ["GET", "/adapters"],
+    ["GET", "/adapters/a/evaluations"],
     ["POST", "/adapters/a/evaluate"],
     ["POST", "/adapters/a/trial"],
+    ["POST", "/adapters/a/accept-evaluation"],
     ["POST", "/adapters/a/activate"],
+    ["POST", "/adapters/a/rollback"],
     ["POST", "/adapters/a/reject"],
   ])("%s %s still allowed", async (method, path) => {
     const mod = await load();
