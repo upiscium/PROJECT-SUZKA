@@ -27,7 +27,7 @@ function serve(status: string, records: unknown[] = []) {
 }
 
 function posts() {
-  return fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([url, init]) => [String(url).replace("/admin-proxy/adapters/" + ID, ""), JSON.parse(init.body)]);
+  return fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([url, init]) => [String(url).replace("/admin-proxy/adapters/" + ID, ""), init.body ? JSON.parse(init.body) : {}]);
 }
 
 function renderPage() {
