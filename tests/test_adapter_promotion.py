@@ -121,14 +121,14 @@ def test_activating_a_second_adapter_archives_the_first(tmp_path: Path) -> None:
     assert status(lab, first.adapter_id) is AdapterStatus.ACTIVE
 
 
-def test_only_the_cli_module_imports_the_promotion_code() -> None:
+def test_only_the_cli_and_the_adapter_page_routes_import_the_promotion_code() -> None:  # the page's routes (#538) are the Human's second door
     repo = Path(__file__).resolve().parents[1]
     root = repo / "suzka"
     scripts = sorted(p for p in (repo / "scripts").rglob("*.py")) if (repo / "scripts").exists() else []
     assert not [p for p in scripts if "adapter_promotion" in p.read_text(encoding="utf-8") or "AdapterRegistry" in p.read_text(encoding="utf-8")]
     importers = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                        if "adapter_promotion" in p.read_text(encoding="utf-8") and p.name not in ("adapter_promotion.py",))
-    assert importers == ["learning/adapter_cli.py"]
+    assert importers == ["api/routes/adapters.py", "learning/adapter_cli.py"]
     forward = re.compile(r"\b(record_evaluation_pass|mark_approved|activate_approved)\b|\.retire\(")
     users = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if forward.search(p.read_text(encoding="utf-8")))
     assert users == ["learning/adapter_promotion.py", "learning/adapter_registry.py"]  # no route, runtime or model code moves an adapter forward
