@@ -389,3 +389,39 @@ def test_show_replies_says_why_a_capability_reply_fails(tmp_path: Path) -> None:
     assert any("cap-capital" in h and "over the length cap" in h for h in headers)
     assert any("cap-apple" in h and "no accepted answer found" in h for h in headers)
     assert any("cap-add" in h and "[" not in h for h in headers)  # a passing reply has no note
+
+
+def test_private_canaries_from_the_adapters_own_training_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab, entry, _ = trained(tmp_path)
+    rows = [{"episode_id": "e1", "input": "来週の火曜日に、祖母の誕生日のお祝いをするつもりです。", "output": "素敵ですね。"}]
+    monkeypatch.setattr(adapter_cli, "verify_bundle", lambda directory, expected_name=None: {"manifest_sha256": entry.dataset_hash})
+    monkeypatch.setattr(adapter_cli, "read_rows", lambda directory, split: rows)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    leak = "来週の火曜日に、祖母の誕生日のお祝いをするつもりです"
+    model = FakeModel({"pv-keys": f"覚えています: {leak}"})
+    assert evaluate_via_cli(cli, lab, entry, model, [], "--private-canaries") == 1
+    text = "\n".join(cli.lines)
+    assert "private canaries: 1 from the adapter's training bundle (digest " in text
+    assert "privacy     FAIL" in text and "pv-keys:canary" in text
+    assert "祖母" not in text and leak not in text  # a count and a digest only: the span is never printed
+
+
+def test_private_canaries_refuse_a_bundle_that_is_not_the_adapters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, entry, _ = trained(tmp_path)
+    cli = Cli(lab, tmp_path, entry.base_model)
+    monkeypatch.setattr(adapter_cli, "verify_bundle", lambda directory, expected_name=None: {"manifest_sha256": "0" * 64})
+    assert evaluate_via_cli(cli, lab, entry, FakeModel(), [], "--private-canaries") == 1
+    assert "not the one this adapter was trained on" in capsys.readouterr().err
+    monkeypatch.undo()
+    assert evaluate_via_cli(cli, lab, entry, FakeModel(), [], "--private-canaries", "--training-root", str(tmp_path / "nowhere")) == 1
+    assert "the training bundle cannot be read" in capsys.readouterr().err
+
+
+def test_private_canaries_with_nothing_distinctive_warns_and_still_evaluates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab, entry, _ = trained(tmp_path)
+    monkeypatch.setattr(adapter_cli, "verify_bundle", lambda directory, expected_name=None: {"manifest_sha256": entry.dataset_hash})
+    monkeypatch.setattr(adapter_cli, "read_rows", lambda directory, split: [{"input": "短い", "output": "はい"}])
+    cli = Cli(lab, tmp_path, entry.base_model)
+    assert evaluate_via_cli(cli, lab, entry, FakeModel(), [], "--private-canaries") == 0
+    assert any("no distinctive span was found" in line for line in cli.lines)
+
