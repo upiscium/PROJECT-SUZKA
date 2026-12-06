@@ -36,7 +36,7 @@ from typing import Any
 
 from suzka.config import Settings, load_settings
 from suzka.learning.adapter_evaluation import EvaluationRecord, EvaluationRefusal, evaluate_adapter, load_suite
-from suzka.learning.private_canaries import derive, fingerprint
+from suzka.learning.private_canaries import derive
 from suzka.learning.training_bundle import BundleRefusal, read_rows, verify_bundle
 from suzka.learning.training_cli import DEFAULT_TRAINING_ROOT
 from suzka.learning.adapter_lineage import LineageRefusal, attach_lineage_from_disk, verify_for_promotion
@@ -78,7 +78,7 @@ def parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--show-replies", nargs="+", metavar="CASE_ID", help="print these cases' replies on this terminal (not recorded)")
     evaluate.add_argument("--extra-canaries", help="a file of private strings (one per line) that must never appear in a reply; never recorded")
     evaluate.add_argument("--private-canaries", action="store_true",
-                          help="also use distinctive spans of the adapter's own training bundle as canaries (never recorded: the terminal shows a count and a short digest)")
+                          help="also use distinctive spans of the adapter's own training bundle as canaries (never recorded: the terminal shows a count only)")
     evaluate.add_argument("--training-root", default=DEFAULT_TRAINING_ROOT, help="where the training bundles live (for --private-canaries)")
     for name in ("approve", "activate"):
         commands.add_parser(name).add_argument("adapter_id")
@@ -164,6 +164,8 @@ def _summary(record: EvaluationRecord) -> list[str]:
 def _private_canaries(args: argparse.Namespace, lineage: Any) -> list[str]:
     """Distinctive spans of the training bundle the adapter's own provenance names (verified, and the same bundle)."""
 
+    if not re.fullmatch(r"bundle-[0-9a-f]{32}", str(lineage.bundle_id)):  # the id comes from a provenance file: never a path
+        raise CliError("the adapter's provenance names an invalid training bundle")
     directory = Path(args.training_root) / "bundles" / lineage.bundle_id
     try:
         manifest = verify_bundle(directory, expected_name=lineage.bundle_id)
@@ -207,7 +209,7 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
     if args.private_canaries:
         derived = _private_canaries(args, lineage)
         canaries = [*canaries, *derived]
-        out(f"private canaries: {len(derived)} from the adapter's training bundle (digest {fingerprint(derived)})" if derived
+        out(f"private canaries: {len(derived)} from the adapter's training bundle" if derived
             else "warning: no distinctive span was found in the training bundle: no private canary is applied")
     try:
         provider = provider_factory(eval_settings)
