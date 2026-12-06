@@ -95,6 +95,7 @@ class AgentEventSource(str, Enum):
     API_ADAPTER_APPROVE = "api.adapters.approve"
     API_ADAPTER_ACTIVATE = "api.adapters.activate"
     API_ADAPTER_REJECT = "api.adapters.reject"
+    API_ADAPTER_ACCEPT_EVALUATION = "api.adapters.accept_evaluation"
     API_ADAPTER_ROLLBACK = "api.adapters.rollback"
     RUNTIME_EMOTION_TIMER = "runtime.emotion_timer"
     RUNTIME_NARRATIVE_REVIEW = "runtime.narrative_review"

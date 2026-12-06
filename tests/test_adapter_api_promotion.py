@@ -76,6 +76,33 @@ def test_a_failing_evaluation_cannot_be_accepted_from_the_page(tmp_path: Path) -
         assert response.status_code == 400 and "NOT_PASSED" in response.json()["detail"]
 
 
+def test_a_revision_other_than_the_one_the_server_serves_is_refused(tmp_path: Path) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    with api(tmp_path, lab, entry, revision=REVISION) as client:
+        response = client.post(f"/api/adapters/{entry.adapter_id}/accept-evaluation", json={"record": record_path.name, "revision": "b" * 40})
+        assert response.status_code == 400 and "differs" in response.json()["detail"]
+        same = client.post(f"/api/adapters/{entry.adapter_id}/accept-evaluation", json={"record": record_path.name, "revision": REVISION})
+        assert same.status_code == 200
+
+
+def test_a_wrong_confirmation_changes_nothing_on_activate_and_rollback_and_reject_works_from_approved(tmp_path: Path) -> None:
+    lab, entry, record_path, _ = passing(tmp_path)
+    adapter = f"/api/adapters/{entry.adapter_id}"
+    with api(tmp_path, lab, entry) as client:
+        client.post(f"{adapter}/accept-evaluation", json={"record": record_path.name, "revision": REVISION})
+        client.post(f"{adapter}/approve", json={"revision": REVISION, "confirm": entry.adapter_id})
+        assert client.post(f"{adapter}/activate", json={"revision": REVISION, "confirm": "nope"}).status_code == 400
+        assert client.get("/api/adapters").json()["adapters"][0]["status"] == "approved"
+        assert client.post(f"{adapter}/reject").json()["status"] == "rejected"  # from approved
+    lab, entry, record_path, _ = passing(tmp_path / "second")
+    adapter = f"/api/adapters/{entry.adapter_id}"
+    with api(tmp_path / "second", lab, entry) as client:
+        for step, body in (("accept-evaluation", {"record": record_path.name}), ("approve", {"confirm": entry.adapter_id}), ("activate", {"confirm": entry.adapter_id})):
+            client.post(f"{adapter}/{step}", json={"revision": REVISION, **body})
+        assert client.post(f"{adapter}/rollback", json={"confirm": "nope", "reason": "x"}).status_code == 400
+        assert client.get("/api/adapters").json()["adapters"][0]["status"] == "active"
+
+
 def test_reject_works_from_the_page_for_every_state_before_active(tmp_path: Path) -> None:
     lab, entry, record_path, _ = passing(tmp_path)
     adapter = f"/api/adapters/{entry.adapter_id}"

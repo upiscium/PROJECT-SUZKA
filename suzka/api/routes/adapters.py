@@ -83,7 +83,6 @@ def evaluate_adapter(
 @router.post("/{adapter_id}/trial", response_model=AdapterResponse)
 def trial_adapter(
     adapter_id: str,
-    registry: AdapterRegistry = Depends(get_adapter_registry),
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> AdapterResponse:
     return _human_cli_only_response(runtime, AgentEventSource.API_ADAPTER_TRIAL)
@@ -122,7 +121,7 @@ def accept_evaluation(
         path = settings.adapter_registry.eval_result_dir / request.record
         return _promotion(settings, registry, request.revision).accept_evaluation(adapter_id, path)
 
-    return _run(runtime, AgentEventSource.API_ADAPTER_TRIAL, handler)
+    return _run(runtime, AgentEventSource.API_ADAPTER_ACCEPT_EVALUATION, handler)
 
 
 @router.post("/{adapter_id}/approve", response_model=AdapterResponse)
@@ -219,9 +218,12 @@ def _confirmed(adapter_id: str, request: AdapterActionRequest) -> None:
 
 
 def _promotion(settings: Settings, registry: AdapterRegistry, revision: str | None) -> AdapterPromotion:
-    revision = revision or settings.model.revision
+    served = settings.model.revision
+    revision = revision or served
     if not revision or not _REVISION.fullmatch(revision):
         raise ValueError("the 40-hex revision of the serving base model is required")
+    if served and revision != served:  # the server pins the revision it serves: approve against that one, not another
+        raise ValueError("the revision differs from the one this server serves")
     return AdapterPromotion(registry, serving_model_id=settings.model.primary_id, serving_revision=revision)
 
 
