@@ -89,6 +89,47 @@ describe("Adapters page", () => {
     await waitFor(() => expect(posts()).toEqual([["/rollback", { confirm: ID, reason: "too chatty" }]]));
   });
 
+  it("asks before rejecting, and rejects only when the Human agrees", async () => {
+    serve("approved");
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    renderPage();
+    const reject = await screen.findByRole("button", { name: "Reject" });
+    fireEvent.click(reject);
+    expect(posts()).toEqual([]);
+    fireEvent.click(reject);
+    await waitFor(() => expect(posts()).toEqual([["/reject", {}]]));
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a refusal with the adapter it belongs to", async () => {
+    serve("trial_active");
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = String(url).replace("/admin-proxy", "");
+      if (path === "/adapters") return { ok: true, status: 200, json: async () => ({ adapters: [adapter("trial_active")] }), text: async () => "" };
+      if (init?.method === "POST") return { ok: false, status: 400, statusText: "Bad Request", text: async () => JSON.stringify({ detail: "EVIDENCE_CHANGED" }) };
+      throw new Error(`unexpected ${path}`);
+    });
+    renderPage();
+    fireEvent.change(await screen.findByPlaceholderText(ID), { target: { value: ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText(new RegExp(`${ID}: .*EVIDENCE_CHANGED`))).toBeInTheDocument();
+  });
+
+  it("trims the typed revision, and a typed confirmation does not survive a move to the next stage", async () => {
+    serve("trial_active");
+    const first = renderPage();
+    fireEvent.change(await screen.findByPlaceholderText("40-hex revision"), { target: { value: `  ${REVISION}  ` } });
+    expect((screen.getByPlaceholderText("40-hex revision") as HTMLInputElement).value).toBe(REVISION);
+    fireEvent.change(screen.getByPlaceholderText(ID), { target: { value: ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(posts()).toEqual([["/approve", { revision: REVISION, confirm: ID }]]));
+    first.unmount();
+    fetchMock.mockReset();
+    serve("approved");
+    renderPage();
+    expect(await screen.findByRole("button", { name: "Activate" })).toBeDisabled(); // a fresh row starts with nothing typed
+  });
+
   it("tells the Human that evaluating is done with the CLI and has no evaluate button", async () => {
     serve("candidate");
     renderPage();

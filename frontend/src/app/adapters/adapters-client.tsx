@@ -29,7 +29,7 @@ export function AdaptersClient() {
       </header>
       <label className="field"><span>Serving base model revision (40 hex; leave empty if the server has one)</span><Input value={revision} onChange={(event) => setRevision(event.target.value.trim())} placeholder="40-hex revision" className="mono" /></label>
       {adapters.error ? <p className="error">{adapters.error.message}</p> : null}
-      {move.error ? <p className="error">{move.error.message}</p> : null}
+      {move.error ? <p className="error">{move.variables ? `${move.variables.adapter.adapter_id}: ` : ""}{move.error.message}</p> : null}
       <div className="grid">
         {Object.entries(grouped).map(([status, items]) => (
           <Card key={status}><CardTitle><Badge data-tone={statusTone(status)}>{status}</Badge></CardTitle>{items.length === 0 ? <p className="muted">No adapters.</p> : items.map((adapter) => <AdapterRow key={adapter.adapter_id} adapter={adapter} revision={revision} busy={move.isPending} onMove={(action, body) => move.mutate({ adapter, action, body: { ...(revision ? { revision } : {}), ...body } })} />)}</Card>
@@ -57,7 +57,7 @@ function AdapterRow({ adapter, revision, busy, onMove }: { adapter: Adapter; rev
           {records.data?.records.map((record) => (
             <div key={record.record} className="action-row">
               <span className="mono">{record.record.slice(-26)}</span>
-              <Badge data-tone={record.overall === "PASS" ? "good" : "bad"}>{record.overall}</Badge>
+              <Badge data-tone={record.overall === "PASS" ? "success" : "danger"}>{record.overall}</Badge>
               <span className="muted">{Object.entries(record.verdicts).map(([key, value]) => `${key} ${value}`).join(" / ")}</span>
               <Button disabled={busy || record.overall !== "PASS"} onClick={() => onMove("accept", { record: record.record })}>Accept this record</Button>
             </div>
@@ -70,7 +70,7 @@ function AdapterRow({ adapter, revision, busy, onMove }: { adapter: Adapter; rev
         {adapter.status === "trial_active" ? <Button disabled={busy || !confirmed} onClick={() => onMove("approve", { confirm: typed })}>Approve</Button> : null}
         {adapter.status === "approved" ? <Button disabled={busy || !confirmed} onClick={() => onMove("activate", { confirm: typed })}>Activate</Button> : null}
         {adapter.status === "active" ? <Button disabled={busy || !confirmed || reason.trim() === ""} onClick={() => onMove("rollback", { confirm: typed, reason: reason.trim() })}>Roll back</Button> : null}
-        {["candidate", "trial_active", "approved"].includes(adapter.status) ? <Button disabled={busy} onClick={() => onMove("reject", {})}>Reject</Button> : null}
+        {["candidate", "trial_active", "approved"].includes(adapter.status) ? <Button disabled={busy} onClick={() => { if (window.confirm(`Reject ${adapter.adapter_id}? This cannot be undone.`)) onMove("reject", {}); }}>Reject</Button> : null}
       </div>
     </article>
   );
