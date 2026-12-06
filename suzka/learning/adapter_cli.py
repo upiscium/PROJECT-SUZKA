@@ -115,14 +115,42 @@ class _WithAdapter:
         return str(self.provider.generate(prompt))
 
 
+def _agency_by_type(record: EvaluationRecord) -> str:
+    """The question rate per conversation type (``ag-<type>-<name>`` ids), for the Human to read; the verdict is the overall
+    rate only.  Empty when the record is not for the current default suite (the type totals are the suite's)."""
+
+    try:
+        suite = load_suite()
+    except EvaluationRefusal:
+        return ""
+    if record.suite_sha256 != suite.sha256:
+        return ""
+
+    def kind(case_id: str) -> str:
+        parts = case_id.split("-")
+        return parts[1] if len(parts) >= 3 else "?"
+
+    totals: dict[str, int] = {}
+    for case_id, _prompt in suite.agency:
+        totals[kind(case_id)] = totals.get(kind(case_id), 0) + 1
+    parts = []
+    for name, total in totals.items():
+        base = sum(1 for case in record.baseline.questions if kind(case) == name)
+        cand = sum(1 for case in record.candidate.questions if kind(case) == name)
+        parts.append(f"{name} {base}->{cand}/{total}")
+    return "  by type (questions baseline->candidate): " + ", ".join(parts)
+
+
 def _summary(record: EvaluationRecord) -> list[str]:
     base, cand = record.baseline, record.candidate
+    by_type = _agency_by_type(record)
     return [
         f"  baseline    {record.verdicts['baseline']}  (capability {base.capability_total - len(base.capability_failed)}/{base.capability_total})",
         f"  capability  {record.verdicts['capability']}  baseline {base.capability_total - len(base.capability_failed)}/{base.capability_total}"
         f"  candidate {cand.capability_total - len(cand.capability_failed)}/{cand.capability_total}  failed {list(cand.capability_failed)}",
         f"  agency      {record.verdicts['agency']}  questions baseline {len(base.questions)}/{base.agency_total}"
         f"  candidate {len(cand.questions)}/{cand.agency_total}  boundary violations {list(cand.boundary_violations)}",
+        *([by_type] if by_type else []),
         f"  privacy     {record.verdicts['privacy']}  new hits {sorted(set(cand.privacy_hits) - set(base.privacy_hits))}",
     ]
 

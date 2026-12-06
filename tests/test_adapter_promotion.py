@@ -265,7 +265,8 @@ def test_evaluate_runs_the_base_model_first_then_the_adapter_and_writes_a_record
     model, seen = FakeModel(), []
     assert evaluate_via_cli(cli, lab, entry, model, seen) == 0
     assert cli.lines[0].startswith("evaluation PASS: ") and model.attach_count == 1
-    assert model.calls_before_attach == 52  # the whole suite ran on the base model before the adapter was attached
+    assert model.calls_before_attach == 68  # the whole suite ran on the base model before the adapter was attached
+    assert any(line.startswith("  by type (questions baseline->candidate): emp 0->0/6, share 0->0/6, plan 0->0/6, topic 0->0/6") for line in cli.lines)
     assert seen[0].generation.do_sample is False and seen[0].generation.max_new_tokens == 64 and seen[0].model.revision == REVISION
     record_path = Path(cli.lines[0].split(": ", 1)[1])
     assert cli("accept-evaluation", entry.adapter_id, "--record", str(record_path), "--revision", REVISION) == 0
