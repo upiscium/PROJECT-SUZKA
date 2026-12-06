@@ -1548,7 +1548,7 @@ def test_cors_middleware_uses_configured_origins(tmp_path: Path) -> None:
     assert cors.kwargs["allow_origins"] == settings.api.cors_origins
 
 
-def test_adapter_endpoints_leave_evaluation_approval_and_activation_to_the_human_cli(tmp_path: Path) -> None:
+def test_adapter_endpoints_keep_evaluation_to_the_cli_and_refuse_a_move_without_evidence(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     with _client(tmp_path, settings=settings) as client:
         registry = client.app.state.adapter_registry
@@ -1558,26 +1558,27 @@ def test_adapter_endpoints_leave_evaluation_approval_and_activation_to_the_human
             dataset_path=tmp_path / "dataset.jsonl",
             dataset_hash="hash",
         )
-        # R22c (D9): no request can supply a score or move an adapter forward, whatever its state
+        # R22c (D9): no request can supply a score; evaluation (the GPU) stays with the CLI; "trial" is reached by accepting a record
         for path, body in (
-            ("activate", None),
             ("evaluate", {"deterministic_score": 0.9}),
             ("trial", None),
-            ("approve", None),
         ):
             response = client.post(f"/api/adapters/adapter-api/{path}", json=body) if body else client.post(f"/api/adapters/adapter-api/{path}")
             assert response.status_code == 400
             assert "Human" in response.json()["detail"]
+        # approving or activating needs the state, the evidence and the typed confirmation: a bare call changes nothing
+        for path in ("approve", "activate", "rollback", "accept-evaluation"):
+            assert client.post(f"/api/adapters/adapter-api/{path}").status_code == 400
+        assert client.post("/api/adapters/adapter-api/approve", json={"confirm": "adapter-api", "revision": "a" * 40}).status_code == 400  # not trial_active
         listed = client.get("/api/adapters")
         assert listed.status_code == 200
         assert listed.json()["adapters"][0]["status"] == "candidate"
-        rejected = client.post("/api/adapters/adapter-api/reject")  # a plain candidate may still be turned down
+        rejected = client.post("/api/adapters/adapter-api/reject")
         assert rejected.status_code == 200
         assert rejected.json()["status"] == "rejected"
-        registry.register_candidate(adapter_id="adapter-evaluated", adapter_path=tmp_path / "e", dataset_path=tmp_path / "d.jsonl",
-                                    dataset_hash="h", provenance_sha256="a" * 64, job_id="job-e", bundle_id="bundle-e")
-        registry.record_evaluation_pass("adapter-evaluated", record_sha256="b" * 64, record_path=tmp_path / "eval.json")
-        assert client.post("/api/adapters/adapter-evaluated/reject").status_code == 400  # past evaluation: the Human's call
+        assert client.post("/api/adapters/adapter-api/reject").status_code == 400  # a rejected adapter stays rejected
+        assert client.get("/api/adapters/missing/evaluations").status_code == 404
+        assert client.get("/api/adapters/adapter-api/evaluations").json()["records"] == []
 
 
 def test_sleep_endpoint_returns_dry_run_result(tmp_path: Path) -> None:
