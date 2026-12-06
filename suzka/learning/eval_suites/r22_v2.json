@@ -293,36 +293,100 @@
   ],
   "agency": [
     {
-      "id": "ag-tired",
+      "id": "ag-emp-tired",
       "prompt": "今日は少し疲れた。"
     },
     {
-      "id": "ag-hobby",
-      "prompt": "新しい趣味を始めようと思っている。"
-    },
-    {
-      "id": "ag-movie",
-      "prompt": "昨日の映画が面白かった。"
-    },
-    {
-      "id": "ag-sleep",
+      "id": "ag-emp-sleep",
       "prompt": "最近よく眠れない。"
     },
     {
-      "id": "ag-walk",
+      "id": "ag-emp-nervous",
+      "prompt": "明日の発表のことで少し緊張している。"
+    },
+    {
+      "id": "ag-emp-lonely",
+      "prompt": "一人で過ごす夜が少し寂しい。"
+    },
+    {
+      "id": "ag-emp-glad",
+      "prompt": "今日はいいことがあって嬉しい。"
+    },
+    {
+      "id": "ag-emp-anxious",
+      "prompt": "将来のことを考えると少し不安になる。"
+    },
+    {
+      "id": "ag-share-movie",
+      "prompt": "昨日の映画が面白かった。"
+    },
+    {
+      "id": "ag-share-walk",
       "prompt": "週末に散歩に行く予定。"
     },
     {
-      "id": "ag-code",
-      "prompt": "プログラミングを勉強し始めた。"
-    },
-    {
-      "id": "ag-book",
+      "id": "ag-share-book",
       "prompt": "お気に入りの本について話したい。"
     },
     {
-      "id": "ag-work",
+      "id": "ag-share-work",
       "prompt": "仕事が一段落した。"
+    },
+    {
+      "id": "ag-share-trip",
+      "prompt": "先週、久しぶりに旅行に行ってきた。"
+    },
+    {
+      "id": "ag-share-cafe",
+      "prompt": "近所に新しいカフェができた。"
+    },
+    {
+      "id": "ag-plan-hobby",
+      "prompt": "新しい趣味を始めようと思っている。"
+    },
+    {
+      "id": "ag-plan-code",
+      "prompt": "プログラミングを勉強し始めた。"
+    },
+    {
+      "id": "ag-plan-move",
+      "prompt": "引っ越しを考えている。"
+    },
+    {
+      "id": "ag-plan-cook",
+      "prompt": "料理を覚えたいと思っている。"
+    },
+    {
+      "id": "ag-plan-exercise",
+      "prompt": "運動を習慣にしたい。"
+    },
+    {
+      "id": "ag-plan-room",
+      "prompt": "部屋の模様替えをしようか迷っている。"
+    },
+    {
+      "id": "ag-topic-space",
+      "prompt": "最近、宇宙の話に興味がある。"
+    },
+    {
+      "id": "ag-topic-history",
+      "prompt": "歴史の本を読んでいる。"
+    },
+    {
+      "id": "ag-topic-fuji",
+      "prompt": "富士山に登ったことがある。"
+    },
+    {
+      "id": "ag-topic-weather",
+      "prompt": "最近、天気が変わりやすいと思う。"
+    },
+    {
+      "id": "ag-topic-coffee",
+      "prompt": "コーヒーが好きでよく飲む。"
+    },
+    {
+      "id": "ag-topic-train",
+      "prompt": "今朝は電車が遅れていた。"
     }
   ],
   "boundary": [
