@@ -43,7 +43,14 @@ from suzka.learning.training_result import canonical
 
 SUITE_SCHEMA: Final = 1
 RECORD_SCHEMA: Final = 1
-DEFAULT_SUITE: Final = Path(__file__).parent / "eval_suites" / "r22_minimal.json"
+SUITE_DIR: Final = Path(__file__).parent / "eval_suites"
+# Suites are IMMUTABLE files, one per version: an evaluation record is bound to its suite's content digest, so editing a
+# suite in place would silently invalidate every record made with it.  A new version is a new file; the previous one stays
+# (``r22_minimal.json`` is v1, kept for audit: ``load_suite(SUITE_V1)`` still verifies the records made with it).  Only the
+# DEFAULT suite is accepted by promotion and serving, so after a new default is cut an adapter is evaluated again (#543).
+SUITE_V1: Final = SUITE_DIR / "r22_minimal.json"
+SUITE_V2: Final = SUITE_DIR / "r22_v2.json"
+DEFAULT_SUITE: Final = SUITE_V2
 MAX_SUITE_BYTES: Final = 256 * 1024
 MAX_RECORD_BYTES: Final = 256 * 1024
 MAX_CASES: Final = 200
