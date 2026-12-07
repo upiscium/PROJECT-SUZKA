@@ -11,7 +11,7 @@ from test_fastapi_backend import _client, _settings
 from test_training_cli import Cli, episode
 
 from suzka.learning import training_opportunity as op
-from suzka.learning.training_job_store import JobState, JobStore
+from suzka.learning.training_job_store import JobStore
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
