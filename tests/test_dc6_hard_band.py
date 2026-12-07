@@ -867,6 +867,30 @@ class HardWorld:
                 watcher.stop()
 
 
+def _stuck_report(supervisor: Any, tb: Any, world: Any) -> str:
+    """What a failed 'never served' wait needs to be understood from a CI log alone (#520): the phase, the virtual clock, how far
+    the re-evaluations got, and where every thread is."""
+
+    import sys
+    import traceback
+
+    frames = sys._current_frames()
+    stacks = []
+    for thread in threading.enumerate():
+        frame = frames.get(thread.ident or 0)
+        if frame is not None:
+            stacks.append(f"--- {thread.name}\n" + "".join(traceback.format_stack(frame, limit=6)))
+    return (f"supervisor never served: phase={supervisor.phase} virtual_now={tb.now():.1f} cycles={supervisor.cycles_launched} "
+            f"watchers={len(world.watchers)} compactions={getattr(world, 'compaction_times', None)}\n" + "\n".join(stacks))
+
+
+def test_the_stuck_report_names_the_phase_the_clock_and_the_threads() -> None:
+    fake = SimpleNamespace(phase="RECONCILING", cycles_launched=3)
+    report = _stuck_report(fake, SimpleNamespace(now=lambda: 4242.0), SimpleNamespace(watchers=[1, 2], compaction_times=[]))
+    assert "phase=RECONCILING" in report and "virtual_now=4242.0" in report and "cycles=3" in report and "watchers=2" in report
+    assert "--- MainThread" in report
+
+
 def test_hard_since_survives_cycle_rebuilds_and_the_ladder_runs_after_t_hard(
     tmp_path: Path,
 ) -> None:
@@ -886,7 +910,8 @@ def test_hard_since_survives_cycle_rebuilds_and_the_ladder_runs_after_t_hard(
         # virtual seconds on the FakeTimebase: a budget of the order of a minute or more of real time.  The wait returns as soon
         # as the supervisor serves, so a loaded CI shard gets room at no cost when the machine is quiet (a real failure now
         # takes about a minute to show instead of a few seconds)
-        assert supervisor.wait_serving(60_000)
+        served = supervisor.wait_serving(60_000)
+        assert served, _stuck_report(supervisor, tb, world)
         origin_unset = supervisor.hard_since
         assert origin_unset is None  # the band cleared: the origin is gone
         # Several re-evaluations rebuilt the cycle (about 10 on a quiet machine).  The count is NOT asserted tighter: virtual
