@@ -28,6 +28,7 @@ from suzka.api.routes import (
     memory,
     r16,
     sleep,
+    training,
     values,
 )
 from suzka.api.origin_guard import ApiOriginGuard, OriginGuardConfig
@@ -1874,6 +1875,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(debug.router)
     app.include_router(memory.router)
     app.include_router(sleep.router)
+    app.include_router(training.router)
     app.include_router(adapters.router)
     app.include_router(values.router)
     app.include_router(r16.router)

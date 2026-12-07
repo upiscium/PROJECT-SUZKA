@@ -1012,6 +1012,9 @@ def test_every_thread_creating_site_has_a_threads_alive_owner() -> None:
         # R21b (#525): supervised training CHILD PROCESSES (not threads): the Popen annotation, the Popen call and
         # its stdin argument.  JobRunner.threads_alive() lists the running children; 21c puts the runner in app.state.
         "suzka/learning/training_job_runner.py": 3,
+        # #526: one synchronous, bounded (3 s) ``nvidia-smi`` call to read the GPU's free memory: no thread, and no child
+        # outlives the call (the timeout kills it), so there is nothing for an owner to list.
+        "suzka/learning/training_opportunity.py": 1,
         # DC-6: the HARD-band watcher (found in app.state by threads_alive()).
         "suzka/runtime/hard_band_watcher.py": 1,
     }, (

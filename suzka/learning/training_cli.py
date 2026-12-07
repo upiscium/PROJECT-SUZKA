@@ -160,6 +160,24 @@ def cmd_candidates(args: argparse.Namespace, memory: MemoryReader, out: Callable
     return 0
 
 
+def cmd_opportunity(settings: Settings, paths: Paths, memory: MemoryReader, out: Callable[[str], None]) -> int:
+    """Is this a good moment to learn?  Read-only (#526 stage 1): counts and states, never text."""
+
+    from suzka.chat_log import ChatLogStore
+    from suzka.learning.training_opportunity import assess, describe, gpu_memory, read_job_facts
+
+    last_training, active, known = read_job_facts(paths.store)
+    try:
+        last_chat = ChatLogStore(settings.chat_log.path).last_activity() if Path(settings.chat_log.path).exists() else None
+    except Exception:  # noqa: BLE001 - an unreadable log is "no chat seen", not a failure of this report
+        last_chat = None
+    opportunity = assess(episode_times=[r.created_at for r in memory.unarchived()], last_training_utc=last_training, job_active=active,
+                         last_chat_utc=last_chat, journal_admits=admission_gate(settings)(), gpu=gpu_memory(), job_state_known=known)
+    for line in describe(opportunity):
+        out(line)
+    return 0
+
+
 def cmd_show(args: argparse.Namespace, memory: MemoryReader, out: Callable[[str], None]) -> int:
     record = memory.committed(args.episode_id)
     if record is None:
@@ -358,6 +376,7 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument("--revision")
     cands = commands.add_parser("candidates")
     cands.add_argument("--limit", type=int, default=0, help="only the newest N")
+    commands.add_parser("opportunity")
     show = commands.add_parser("show")
     show.add_argument("episode_id")
     template = commands.add_parser("adoption-template")
@@ -406,6 +425,8 @@ def main(argv: Sequence[str] | None = None, *, memory_factory: Callable[[Setting
         paths = _paths(args)
         if args.command == "build-bundle" and not _REVISION.fullmatch(args.revision):
             raise CliError("--revision must be the pinned 40-hex revision")
+        if args.command == "opportunity":
+            return cmd_opportunity(settings, paths, memory_factory(settings), out)
         if args.command in ("candidates", "show", "build-bundle"):
             memory = memory_factory(settings)
             if args.command == "candidates":
