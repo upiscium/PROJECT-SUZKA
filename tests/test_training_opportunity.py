@@ -103,22 +103,30 @@ def test_gpu_memory_parses_nvidia_smi_and_tolerates_its_absence() -> None:
     class Done:
         stdout = "9421, 24576\n"
 
-    assert op.gpu_memory(lambda *a, **k: Done()) == (9421, 24576)
+    assert op.gpu_memory(lambda *a, **k: Done(), lambda: "/x/nvidia-smi") == (9421, 24576)
 
     def missing(*a, **k):  # type: ignore[no-untyped-def]
         raise FileNotFoundError
 
-    assert op.gpu_memory(missing) == (None, None)
+    assert op.gpu_memory(missing, lambda: "/x/nvidia-smi") == (None, None)
 
     class Garbage:
         stdout = "not a number\n"
 
-    assert op.gpu_memory(lambda *a, **k: Garbage()) == (None, None)
+    assert op.gpu_memory(lambda *a, **k: Garbage(), lambda: "/x/nvidia-smi") == (None, None)
 
     def slow(*a, **k):  # type: ignore[no-untyped-def]
         raise subprocess.TimeoutExpired("nvidia-smi", 3)
 
-    assert op.gpu_memory(slow) == (None, None)
+    assert op.gpu_memory(slow, lambda: "/x/nvidia-smi") == (None, None)
+
+
+def test_nvidia_smi_is_found_off_the_services_short_path_and_its_absence_means_unknown() -> None:
+    assert op.find_nvidia_smi(lambda name: "/on/path/nvidia-smi", lambda path: False) == "/on/path/nvidia-smi"
+    # not on PATH (a service's PATH is short), but in the NixOS system profile
+    assert op.find_nvidia_smi(lambda name: None, lambda path: path == "/run/current-system/sw/bin/nvidia-smi") == "/run/current-system/sw/bin/nvidia-smi"
+    assert op.find_nvidia_smi(lambda name: None, lambda path: False) is None
+    assert op.gpu_memory(lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")), lambda: None) == (None, None)
 
 
 def test_describe_prints_counts_and_states_never_text() -> None:

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 import os
+import shutil
 import sqlite3
 import subprocess
 from typing import Final
@@ -76,11 +77,25 @@ def read_job_facts(db_path: Path) -> tuple[str | None, bool, bool]:
     return last, active is not None, True
 
 
-def gpu_memory(run: Callable[..., object] = subprocess.run) -> tuple[int | None, int | None]:
+# A service's PATH is short (NixOS keeps nvidia-smi under /run/current-system/sw/bin): look in the usual places as well.
+_SMI_DIRS: Final = ("/run/current-system/sw/bin", "/run/opengl-driver/bin", "/usr/local/bin", "/usr/bin", "/bin")
+
+
+def find_nvidia_smi(which: Callable[[str], str | None] = shutil.which, exists: Callable[[str], bool] = os.path.isfile) -> str | None:
+    found = which("nvidia-smi")
+    if found:
+        return found
+    return next((path for path in (f"{directory}/nvidia-smi" for directory in _SMI_DIRS) if exists(path)), None)
+
+
+def gpu_memory(run: Callable[..., object] = subprocess.run, find: Callable[[], str | None] = find_nvidia_smi) -> tuple[int | None, int | None]:
     """(free MiB, total MiB) of the first GPU, or (None, None) when ``nvidia-smi`` is not there or fails."""
 
+    smi = find()
+    if smi is None:
+        return None, None
     try:
-        result = run(["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+        result = run([smi, "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
                      capture_output=True, text=True, timeout=3.0, check=False)
         line = str(result.stdout).strip().splitlines()[0]  # type: ignore[attr-defined]
         free, total = (int(part.strip()) for part in line.split(","))
