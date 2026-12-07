@@ -468,7 +468,9 @@ def test_suite_check_runs_the_base_model_alone_and_reports_the_suite_without_tou
     cli = Cli(lab, tmp_path, entry.base_model)
     model = FakeModel()
     before = lab.registry.list()
+    tree = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
     assert suite_check(cli, model) == 0
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == tree  # not a file, record or directory appeared
     text = "\n".join(cli.lines)
     assert model.attach_count == 0 and model.calls_before_attach == 76  # the whole suite, on the base model, no adapter attached
     assert "76 replies on the base model (greedy)" in text and "capability   36/36" in text
@@ -511,4 +513,5 @@ def test_suite_check_replies_are_for_a_terminal_only_and_ids_are_checked(tmp_pat
     cli2 = Cli(lab, tmp_path, entry.base_model)
     assert suite_check(cli2, FakeModel(), "--show-replies", "cap-capital") == 0
     assert "--- cap-capital ---" in "\n".join(cli2.lines) and "東京です" in "\n".join(cli2.lines)
+    assert cli2.lines.index(next(line for line in cli2.lines if line.startswith("--- cap-capital"))) > cli2.lines.index(next(line for line in cli2.lines if "baseline     " in line))  # after the summary
     assert suite_check(Cli(lab, tmp_path, entry.base_model), FakeModel(), "--max-new-tokens", "0") == 1  # a bad token budget is refused first
