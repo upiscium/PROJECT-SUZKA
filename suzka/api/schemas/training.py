@@ -11,6 +11,7 @@ class TrainingOpportunityResponse(BaseModel):
     last_training_utc: str | None = None
     days_since_training: float | None = None
     training_job_active: bool
+    job_state_known: bool
     idle_minutes: float | None = None
     journal_admits: bool
     gpu_free_mib: int | None = None

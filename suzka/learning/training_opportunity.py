@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+import os
 import sqlite3
 import subprocess
 from typing import Final
@@ -27,12 +28,13 @@ GPU_NEEDED_MIB: Final = 14 * 1024  # what a QLoRA run wanted on the measured mod
 @dataclass(frozen=True, slots=True)
 class Opportunity:
     ready: bool
-    blockers: tuple[str, ...]  # TRAINING_ACTIVE / JOURNAL_SOFT_BAND / CHAT_ACTIVE / FEW_NEW_EPISODES
+    blockers: tuple[str, ...]  # JOB_STATE_UNKNOWN / TRAINING_ACTIVE / JOURNAL_SOFT_BAND / CHAT_ACTIVE / FEW_NEW_EPISODES
     unarchived_episodes: int
     new_episodes: int  # created after the last completed training (all unarchived ones when none ran)
     last_training_utc: str | None
     days_since_training: float | None
     training_job_active: bool
+    job_state_known: bool  # False when the job store exists but could not be read
     idle_minutes: float | None  # since the last chat turn; None when there is none
     journal_admits: bool
     gpu_free_mib: int | None
@@ -51,12 +53,17 @@ def _parse(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def read_job_facts(db_path: Path) -> tuple[str | None, bool]:
-    """(the last COMPLETED job's ``updated_utc``, whether a job is queued / running / being cancelled), read-only.  A missing
-    or unreadable store is "no jobs"."""
+def read_job_facts(db_path: Path) -> tuple[str | None, bool, bool]:
+    """(the last COMPLETED job's ``updated_utc``, whether a job is queued / running / being cancelled, whether the store could
+    be READ), through a read-only connection.  A store that does not exist is "no jobs" (readable); one that exists but cannot
+    be read (no permission, locked, damaged, a WAL file that cannot be created) is UNKNOWN: it must never look like "no job"."""
 
-    if not db_path.is_file():
-        return None, False
+    try:
+        os.stat(db_path)
+    except FileNotFoundError:
+        return None, False, True
+    except OSError:
+        return None, False, False
     try:
         connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
         try:
@@ -64,9 +71,9 @@ def read_job_facts(db_path: Path) -> tuple[str | None, bool]:
             active = connection.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING','CANCEL_REQUESTED') LIMIT 1").fetchone()
         finally:
             connection.close()
-    except sqlite3.Error:
-        return None, False
-    return last, active is not None
+    except (sqlite3.Error, OSError):
+        return None, False, False
+    return last, active is not None, True
 
 
 def gpu_memory(run: Callable[..., object] = subprocess.run) -> tuple[int | None, int | None]:
@@ -83,7 +90,7 @@ def gpu_memory(run: Callable[..., object] = subprocess.run) -> tuple[int | None,
 
 
 def assess(*, episode_times: Iterable[str], last_training_utc: str | None, job_active: bool, last_chat_utc: str | None,
-           journal_admits: bool, gpu: tuple[int | None, int | None], now: datetime | None = None) -> Opportunity:
+           journal_admits: bool, gpu: tuple[int | None, int | None], now: datetime | None = None, job_state_known: bool = True) -> Opportunity:
     """The pure decision over what was read."""
 
     now = now or datetime.now(UTC)
@@ -93,6 +100,8 @@ def assess(*, episode_times: Iterable[str], last_training_utc: str | None, job_a
     chat = _parse(last_chat_utc)
     idle = None if chat is None else max(0.0, (now - chat).total_seconds() / 60.0)
     blockers = []
+    if not job_state_known:  # a job may be running: say so rather than guess "none"
+        blockers.append("JOB_STATE_UNKNOWN")
     if job_active:
         blockers.append("TRAINING_ACTIVE")
     if not journal_admits:
@@ -105,7 +114,7 @@ def assess(*, episode_times: Iterable[str], last_training_utc: str | None, job_a
     return Opportunity(
         ready=not blockers, blockers=tuple(blockers), unarchived_episodes=len(times), new_episodes=new,
         last_training_utc=last_training_utc, days_since_training=None if trained is None else (now - trained).total_seconds() / 86400.0,
-        training_job_active=job_active, idle_minutes=idle, journal_admits=journal_admits, gpu_free_mib=free, gpu_total_mib=total,
+        training_job_active=job_active, job_state_known=job_state_known, idle_minutes=idle, journal_admits=journal_admits, gpu_free_mib=free, gpu_total_mib=total,
         gpu_enough=None if free is None else free >= GPU_NEEDED_MIB, checked_at=now.isoformat(timespec="seconds"),
     )
 
@@ -121,7 +130,8 @@ def describe(opportunity: Opportunity) -> list[str]:
         f"training opportunity: {'READY' if opportunity.ready else 'not now'}"
         + ("" if opportunity.ready else f"  ({', '.join(opportunity.blockers)})"),
         f"  new episodes since the last training: {opportunity.new_episodes} (need {MIN_NEW_EPISODES}); unarchived in total {opportunity.unarchived_episodes}",
-        f"  last training: {last}; a job is {'active' if opportunity.training_job_active else 'not active'}",
+        f"  last training: {last}; a job is " + ("UNKNOWN (the job store could not be read)" if not opportunity.job_state_known
+                                              else "active" if opportunity.training_job_active else "not active"),
         f"  chat: {idle} (need {MIN_IDLE_MINUTES}); journal below its soft band: {'yes' if opportunity.journal_admits else 'no'}",
         f"  GPU: {gpu}",
         "  adopting the episodes and starting the job are yours: training_cli candidates / build-bundle / request / run",

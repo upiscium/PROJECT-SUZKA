@@ -65,12 +65,12 @@ def test_the_idle_boundary_is_thirty_minutes() -> None:
 
 
 def test_job_facts_are_read_only_and_a_missing_store_means_no_jobs(tmp_path: Path) -> None:
-    assert op.read_job_facts(tmp_path / "none.sqlite3") == (None, False)
+    assert op.read_job_facts(tmp_path / "none.sqlite3") == (None, False, True)
     root = tmp_path / "training"
     root.mkdir(mode=0o700)
     store_path = root / "jobs.sqlite3"
     JobStore(store_path)  # creates the schema
-    assert op.read_job_facts(store_path) == (None, False)
+    assert op.read_job_facts(store_path) == (None, False, True)
     # a read-only connection cannot write: the helper does not even try
     connection = sqlite3.connect(f"{store_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
@@ -80,6 +80,23 @@ def test_job_facts_are_read_only_and_a_missing_store_means_no_jobs(tmp_path: Pat
         pass
     finally:
         connection.close()
+
+
+def test_a_store_that_exists_but_cannot_be_read_is_unknown_never_no_job(tmp_path: Path) -> None:
+    broken = tmp_path / "jobs.sqlite3"
+    broken.write_bytes(b"this is not a sqlite database at all" * 20)
+    assert op.read_job_facts(broken) == (None, False, False)
+    locked = tmp_path / "sub"
+    locked.mkdir()
+    (locked / "jobs.sqlite3").write_bytes(b"x")
+    locked.chmod(0)  # not even traversable
+    try:
+        assert op.read_job_facts(locked / "jobs.sqlite3") == (None, False, False)
+    finally:
+        locked.chmod(0o700)
+    result = op.assess(**ready_inputs(job_state_known=False))
+    assert not result.ready and result.blockers == ("JOB_STATE_UNKNOWN",) and result.job_state_known is False
+    assert any("UNKNOWN (the job store could not be read)" in line for line in op.describe(result))
 
 
 def test_gpu_memory_parses_nvidia_smi_and_tolerates_its_absence() -> None:
@@ -129,6 +146,6 @@ def test_the_api_route_reports_the_same_and_is_read_only(tmp_path: Path, monkeyp
         body = client.get("/api/training/opportunity").json()
         assert body["ready"] is False and "FEW_NEW_EPISODES" in body["blockers"]
         assert body["min_new_episodes"] == 20 and body["min_idle_minutes"] == 30 and body["training_job_active"] is False
-        assert body["gpu_enough"] is None and body["last_training_utc"] is None
+        assert body["job_state_known"] is True and body["gpu_enough"] is None and body["last_training_utc"] is None
         assert not (tmp_path / ".suzka" / "training").exists()  # looking creates no training root and no job store
         assert client.post("/api/training/opportunity").status_code == 405
