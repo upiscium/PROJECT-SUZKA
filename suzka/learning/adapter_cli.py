@@ -194,7 +194,6 @@ def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[st
     except Exception as error:  # noqa: BLE001 - OOM, a missing snapshot, a broken install: a message, not a traceback
         raise CliError(f"the model could not be loaded: {type(error).__name__}") from error
     wanted = set(args.show_replies or ())
-    notes: dict[str, str] = {}
     shown: list[tuple[str, str, str]] = []
     reasons: dict[str, str] = {}
     cases = {case_id: (accept, cap) for case_id, _, accept, cap in suite.capability}
@@ -208,7 +207,7 @@ def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[st
     measure = run_suite(_Base(provider), suite, reply_sink=lambda case, reply, note: sink("base", case, reply, note))
     ok = measure.capability_total - len(measure.capability_failed)
     out(f"suite {suite.sha256[:12]}: {measure.reply_total} replies on the base model (greedy), revision {args.revision[:12]}")
-    out(f"  capability   {ok}/{measure.capability_total} ({_accuracy(measure) * 100:.0f}%; a baseline below {MIN_ACCURACY * 100:.0f}% cannot be a yardstick)")
+    out(f"  capability   {ok}/{measure.capability_total} ({float(_accuracy(measure)) * 100:.0f}%; a baseline below {float(MIN_ACCURACY) * 100:.0f}% cannot be a yardstick)")
     for case_id in measure.capability_failed:
         out(f"    failed {case_id}: {reasons.get(case_id, '?')}")
     kinds: dict[str, list[int]] = {}
