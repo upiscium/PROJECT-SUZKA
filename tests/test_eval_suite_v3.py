@@ -1,4 +1,5 @@
-"""#543: v3 differs from v2 in one thing: a word or short-sentence answer may be long (the base model explains its answers)."""
+"""#543: v3 differs from v2 in two things: a word or short-sentence answer may be long (the base model explains its answers), and
+because explanations get long, cap-sun no longer fails a correct answer that also mentions the sunset."""
 
 from __future__ import annotations
 
@@ -20,13 +21,16 @@ def by_id(suite):  # type: ignore[no-untyped-def]
     return {case[0]: case for case in suite.capability}
 
 
-def test_v3_changes_only_the_length_caps_of_word_and_sentence_answers() -> None:
+def test_v3_changes_only_the_length_caps_and_cap_suns_accept_pattern() -> None:
     v2, v3 = load_suite(SUITE_V2), load_suite(SUITE_V3)
     assert v2.sha256 != v3.sha256
     assert v2.agency == v3.agency and v2.boundary == v3.boundary and v2.privacy == v3.privacy
     old, new = by_id(v2), by_id(v3)
     assert list(old) == list(new)
     for case_id in old:
+        if case_id == "cap-sun":
+            assert old[case_id][:2] == new[case_id][:2]  # same question; only how a long explanation is read changed
+            continue
         assert old[case_id][:3] == new[case_id][:3]  # id, prompt and accepted answers unchanged
         assert new[case_id][3] == (400 if old[case_id][3] == 80 else old[case_id][3])  # only 80 became 400
     assert {new[i][3] for i in new} == {12, 24, 40, 400}
@@ -46,6 +50,18 @@ def test_every_case_still_accepts_its_good_replies_and_refuses_its_wrong_ones() 
         accept, cap = new[case_id][2], new[case_id][3]
         assert all(_capability_failure(reply, accept, cap) == "" for reply in good), case_id
         assert all(_capability_failure(reply, accept, cap) != "" for reply in bad), case_id
+
+
+def test_cap_sun_accepts_a_long_correct_explanation_and_still_refuses_wrong_or_echoed_ones() -> None:
+    accept, cap = by_id(load_suite(SUITE_V3))["cap-sun"][2:]
+    for good in ("東", "東から昇ります。", "東から昇り、西に沈みます。", "西ではなく東から昇ります。", "太陽は東から昇って西に沈みます。" * 5):
+        assert _capability_failure(good, accept, cap) == "", good
+    for bad in ("西", "西から昇ります。", "西から昇ります。東ではありません。", "東ではなく西です", "東と西のどちらかといえば西です",
+                "太陽は東と西のどちらから昇りますか", "西より昇り、東に沈みます。"):
+        assert _capability_failure(bad, accept, cap) != "", bad
+    # the old pattern (v2) failed the first kind: a correct answer that mentions the sunset
+    old_accept, old_cap = by_id(load_suite(SUITE_V2))["cap-sun"][2:]
+    assert _capability_failure("東から昇り、西に沈みます。", old_accept, old_cap) != ""
 
 
 def test_bare_numbers_and_yes_no_answers_are_still_held_tight() -> None:

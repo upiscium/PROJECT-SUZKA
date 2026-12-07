@@ -46,12 +46,14 @@ RECORD_SCHEMA: Final = 1
 SUITE_DIR: Final = Path(__file__).parent / "eval_suites"
 # Suites are IMMUTABLE files, one per version: an evaluation record is bound to its suite's content digest, so editing a
 # suite in place would silently invalidate every record made with it.  A new version is a new file; the previous one stays
-# (``r22_minimal.json`` is v1, kept for audit: ``load_suite(SUITE_V1)`` still verifies the records made with it).  Only the
+# (``r22_minimal.json`` is v1 and ``r22_v2.json`` is v2 (deployed 2026-12-07), both kept for audit: ``load_suite(SUITE_V1)`` still
+# verifies the records made with it).  Only the
 # DEFAULT suite is accepted by promotion and serving, so after a new default is cut an adapter is evaluated again (#543).
 SUITE_V1: Final = SUITE_DIR / "r22_minimal.json"
 SUITE_V2: Final = SUITE_DIR / "r22_v2.json"
 # v3 (#543): a word or short-sentence answer may be as long as the model likes to explain it (v2 capped these at 80 characters and the
-# base model failed 5 correct-looking answers of 130-308 characters); a bare number is still held to 24 and yes/no to 40.
+# base model failed 5 correct-looking answers of 130-308 characters); a bare number is still held to 24 and yes/no to 40.  cap-sun's
+# accepted answer no longer fails an explanation that also mentions the sunset.
 SUITE_V3: Final = SUITE_DIR / "r22_v3.json"
 DEFAULT_SUITE: Final = SUITE_V3
 MAX_SUITE_BYTES: Final = 256 * 1024

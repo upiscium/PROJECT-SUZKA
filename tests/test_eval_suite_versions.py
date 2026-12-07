@@ -8,7 +8,7 @@ from suzka.learning.adapter_evaluation import DEFAULT_SUITE, SUITE_DIR, SUITE_V1
 V1_DIGEST = "10b284de634608304dda735f78e9e6e76f70f98048cbff8cf8cd69112d8637af"
 # v2 was deployed (2026-12-07, suite 9dfdb945263a): frozen the same way.
 V2_DIGEST = "9dfdb945263a516aff1a5c32ac15eeed38ed1950e00a888bd7564e1c4171ff15"
-V3_DIGEST = "19b60ad99741b6ac2006404cf91619365c631f6421510e2e41904a2b0449835f"
+V3_DIGEST = "5ba726cb2fc6ca4778538d0de6f74a18c7c5009e759cd16b8d39aee563ca3a6c"
 
 
 def test_v1_is_frozen() -> None:
