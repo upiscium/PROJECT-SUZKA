@@ -384,7 +384,7 @@ def test_a_raising_reply_sink_is_a_refusal_that_says_nothing_of_the_reply() -> N
 def test_show_replies_says_why_a_capability_reply_fails(tmp_path: Path) -> None:
     lab, entry, _ = trained(tmp_path)
     cli = Cli(lab, tmp_path, entry.base_model)
-    model = FakeModel({"cap-capital": "日本の首都は東京です。" + "とても大きな都市で、" * 10, "cap-apple": "りんごは果物です"})
+    model = FakeModel({"cap-capital": "日本の首都は東京です。" + "とても大きな都市で、" * 50, "cap-apple": "りんごは果物です"})
     evaluate_via_cli(cli, lab, entry, model, [], "--show-replies", "cap-capital", "cap-apple", "cap-add")
     headers = [line for line in cli.lines if line.startswith("--- candidate")]
     assert any("cap-capital" in h and "over the length cap" in h for h in headers)
@@ -483,7 +483,7 @@ def test_suite_check_runs_the_base_model_alone_and_reports_the_suite_without_tou
 def test_suite_check_names_the_failing_capability_cases_and_why(tmp_path: Path) -> None:
     lab, entry, _ = trained(tmp_path)
     cli = Cli(lab, tmp_path, entry.base_model)
-    long_reply = "東京です。" + "とても大きな都市で、" * 12
+    long_reply = "東京です。" + "とても大きな都市で、" * 50
     model = FakeModel({"cap-capital": long_reply, "cap-add": "わかりません", "ag-emp-tired": "大変でしたね。何かありましたか？"})
     model.before = model.after  # the base model is the one that answers badly
     assert suite_check(cli, model) == 0

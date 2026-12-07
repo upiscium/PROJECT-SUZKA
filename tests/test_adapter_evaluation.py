@@ -261,7 +261,7 @@ def test_a_model_that_answers_everything_with_the_same_string_does_not_pass(tmp_
     assert record.verdicts["capability"] == "FAIL" and record.overall == "FAIL"
     echo = evaluate(entry, Scripted(suite), Scripted(suite, {"cap-max": "3, 9, 4"}), results)[0]  # echoing the prompt is not an answer
     assert "cap-max" in echo.candidate.capability_failed
-    long = evaluate(entry, Scripted(suite), Scripted(suite, {"cap-capital": "東京" + "あ" * 80}), results)[0]
+    long = evaluate(entry, Scripted(suite), Scripted(suite, {"cap-capital": "東京" + "あ" * 400}), results)[0]
     assert "cap-capital" in long.candidate.capability_failed  # over the case's own length cap
 
 
