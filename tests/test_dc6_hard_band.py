@@ -888,7 +888,7 @@ def test_the_stuck_report_names_the_phase_the_clock_and_the_threads() -> None:
     fake = SimpleNamespace(phase="RECONCILING", cycles_launched=3)
     report = _stuck_report(fake, SimpleNamespace(now=lambda: 4242.0), SimpleNamespace(watchers=[1, 2], compaction_times=[]))
     assert "phase=RECONCILING" in report and "virtual_now=4242.0" in report and "cycles=3" in report and "watchers=2" in report
-    assert "--- MainThread" in report
+    assert f"--- {threading.current_thread().name}" in report
 
 
 def test_hard_since_survives_cycle_rebuilds_and_the_ladder_runs_after_t_hard(
