@@ -22,6 +22,9 @@ export class TurnEnded extends Error {
   }
 }
 
+/** The server does not know the turn any more, or kept the reply but cannot read it back: the wait is over for good. */
+export class TurnLost extends Error {}
+
 export function newRequestId(): string {
   const crypto = globalThis.crypto;
   if (crypto?.randomUUID) return crypto.randomUUID();
@@ -50,7 +53,11 @@ export function writePending(pending: PendingTurn | null) {
   }
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
 
 /** Poll one turn until it is final.  A dropped connection is retried (that is the point of keeping the turn on the server);
  * a turn the server does not know (404) ends the wait with ``null``. */
@@ -67,7 +74,7 @@ export async function waitForTurn(requestId: string, signal?: AbortSignal): Prom
       if (error instanceof ApiError && error.status === 404) return null;
       if (++errors >= POLL.giveUpAfterErrors) throw error;
     }
-    await sleep(delay);
+    await sleep(delay, signal);
     delay = Math.min(Math.max(delay, 1) * 2, POLL.cap);
   }
 }
@@ -75,7 +82,7 @@ export async function waitForTurn(requestId: string, signal?: AbortSignal): Prom
 /** What a COMPLETED turn looks like to the rest of the screen (the same shape the synchronous reply has). */
 export function asChatResponse(turn: ChatTurnResponse): ChatResponse {
   const result = turn.result;
-  if (!result) throw new Error("The reply was kept but could not be read back. Reload the chat to see it.");
+  if (!result) throw new TurnLost("The reply was kept but could not be read back. Reload the chat to see it.");
   return {
     episode_id: result.episode_id,
     response: result.response,
@@ -91,7 +98,7 @@ export function asChatResponse(turn: ChatTurnResponse): ChatResponse {
 export async function sendTurn(body: ChatRequest, requestId: string, signal?: AbortSignal): Promise<ChatResponse> {
   const first = await api.submitChatTurn({ ...body, request_id: requestId });
   const turn = FINAL_STATES.has(first.state) ? first : await waitForTurn(requestId, signal);
-  if (turn === null) throw new Error("The server no longer knows this message. Send it again.");
+  if (turn === null) throw new TurnLost("The server no longer knows this message. Send it again.");
   if (turn.state !== "COMPLETED") throw new TurnEnded(turn.state as "FAILED" | "CANCELLED", turn.reason);
   return asChatResponse(turn);
 }

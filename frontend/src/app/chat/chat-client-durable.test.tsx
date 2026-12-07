@@ -130,4 +130,90 @@ describe("Chat page with durable turns", () => {
     expect((screen.getByPlaceholderText(/Send a message/) as HTMLTextAreaElement).value).toBe("lost words");
     expect(window.localStorage.getItem(PENDING_STORAGE_KEY)).toBeNull();
   });
+
+  it("with durable turns off on the server, the page says so and keeps the chat (a 404 is not 'deleted elsewhere')", async () => {
+    serve(baseRoutes({ "POST /api/chat/turns": () => ({ __status: 404, body: "Chat turns are not enabled" }) }));
+    renderPage();
+    fireEvent.change(screen.getByPlaceholderText(/Send a message/), { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect((await screen.findAllByText(/Durable chat turns are not enabled on the server/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/deleted elsewhere/)).toBeNull();
+    expect(window.localStorage.getItem("suzka.chat.session")).toBe("s1"); // the chat the send opened is kept
+    expect(window.localStorage.getItem(PENDING_STORAGE_KEY)).toBeNull();
+  });
+
+  it("after a dropped connection the same message is sent again with the SAME id, so the server never runs it twice", async () => {
+    const ids: string[] = [];
+    let attempt = 0;
+    serve(baseRoutes({
+      "POST /api/chat/turns": (_url, init) => { ids.push(JSON.parse(String(init?.body)).request_id); return ++attempt === 1 ? turn("QUEUED") : turn("COMPLETED", { result: RESULT }); },
+      "GET /api/chat/turns/*": () => new TypeError("network down"),
+    }));
+    POLL.giveUpAfterErrors = 2;
+    renderPage();
+    const box = screen.getByPlaceholderText(/Send a message/) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "once only" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(box.value).toBe("once only")); // the draft came back
+    expect(window.localStorage.getItem(PENDING_STORAGE_KEY)).not.toBeNull(); // kept: a reload could still fetch the reply
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Durable answer")).toBeInTheDocument();
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+  });
+
+  it("a new message after a settled failure gets a new id", async () => {
+    const ids: string[] = [];
+    let attempt = 0;
+    serve(baseRoutes({
+      "POST /api/chat/turns": (_url, init) => { ids.push(JSON.parse(String(init?.body)).request_id); return ++attempt === 1 ? turn("FAILED", { reason: "INTERRUPTED" }) : turn("COMPLETED", { result: RESULT }); },
+    }));
+    renderPage();
+    const box = screen.getByPlaceholderText(/Send a message/) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "again" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(box.value).toBe("again"));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Durable answer")).toBeInTheDocument();
+    expect(ids[1]).not.toBe(ids[0]); // FAILED means it never committed: a fresh turn
+  });
+
+  it("when the connection is lost while resuming, the record is kept, the composer is released and the Human is told", async () => {
+    window.localStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify({ request_id: "r-old", message: "m", session_id: null }));
+    serve(baseRoutes({ "GET /api/chat/turns/*": () => new TypeError("network down") }));
+    POLL.giveUpAfterErrors = 2;
+    renderPage();
+    expect(await screen.findByText(/Could not reach the server to fetch the reply/)).toBeInTheDocument();
+    expect(window.localStorage.getItem(PENDING_STORAGE_KEY)).not.toBeNull();
+    expect(screen.queryByLabelText("Resuming your last message")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("resuming under React StrictMode (effects run twice) still finishes once and releases the composer", async () => {
+    window.localStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify({ request_id: "r-old", message: "before", session_id: "s1" }));
+    serve(baseRoutes({
+      "GET /api/chat/turns/*": () => turn("COMPLETED", { result: RESULT }),
+      "GET /api/chat/sessions/*": () => ({ session: { session_id: "s1", title: "t", created_at: "t", updated_at: "t" }, turns: [
+        { role: "user", content: "before", episode_id: null, created_at: "t" }, { role: "assistant", content: "Durable answer", episode_id: "episode-1", created_at: "t" }] }),
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(<React.StrictMode><QueryClientProvider client={client}><ChatClient /></QueryClientProvider></React.StrictMode>);
+    expect(await screen.findByText("Durable answer")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByLabelText("Resuming your last message")).toBeNull());
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled(); // empty composer: disabled by emptiness, not stuck
+    fireEvent.change(screen.getByPlaceholderText(/Send a message/), { target: { value: "next" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(window.localStorage.getItem(PENDING_STORAGE_KEY)).toBeNull();
+  });
+
+  it("the reply to a resumed turn is shown even when its chat can no longer be opened", async () => {
+    window.localStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify({ request_id: "r-old", message: "orphan", session_id: "s-deleted" }));
+    serve(baseRoutes({
+      "GET /api/chat/turns/*": () => turn("COMPLETED", { result: RESULT }),
+      "GET /api/chat/sessions/*": () => ({ __status: 404, body: "Chat session not found" }),
+    }));
+    renderPage();
+    expect(await screen.findByText("Durable answer")).toBeInTheDocument();
+    expect(screen.getByText("orphan")).toBeInTheDocument();
+  });
 });
