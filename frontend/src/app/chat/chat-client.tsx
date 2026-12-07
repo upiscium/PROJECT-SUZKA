@@ -12,6 +12,18 @@ import {
   type CommandKind,
   type CommandStatus,
 } from "@/lib/api";
+import {
+  TurnEnded,
+  TurnLost,
+  asChatResponse,
+  durableTurns,
+  newRequestId,
+  readPending,
+  sendTurn,
+  waitForTurn,
+  writePending,
+  type PendingTurn,
+} from "./durable-turn";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/input";
@@ -88,6 +100,14 @@ export function ChatClient() {
   // already-rendered turn still post to the current session.
   const sessionRef = useRef<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // R23 (#555): the id of the turn being waited for (to cancel it), and a turn picked up again after a reload.
+  const requestRef = useRef<string | null>(null);
+  const [activeRequest, setActiveRequest] = useState<string | null>(null);
+  // After a dropped connection the turn may still be running on the server: sending the same message again reuses its id, so
+  // it is never run twice (the server returns the turn it already has).
+  const lostRef = useRef<{ message: string; sessionId: string | null; requestId: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const [resuming, setResuming] = useState<PendingTurn | null>(null);
   const queryClient = useQueryClient();
   const sessions = useQuery({ queryKey: ["chat-sessions"], queryFn: api.chatSessions });
 
@@ -101,22 +121,24 @@ export function ChatClient() {
   // current (a later click, or a message sent meanwhile) is dropped.
   const loadToken = useRef(0);
 
-  const openSession = async (id: string) => {
+  const openSession = async (id: string): Promise<boolean> => {
     const token = ++loadToken.current;
     setLoadError(null);
     try {
       const detail = await api.chatSession(id);
-      if (token !== loadToken.current) return;
+      if (token !== loadToken.current) return false;
       selectSession(id);
       setHistory(turnsFromLog(detail.turns));
+      return true;
     } catch (error) {
-      if (token !== loadToken.current) return;
+      if (token !== loadToken.current) return false;
       if (error instanceof ApiError && error.status === 404) {
         if (storedSession() === id) storeSession(null);
         setLoadError("That chat no longer exists.");
       } else {
         setLoadError(error instanceof Error ? error.message : "Could not load the chat.");
       }
+      return false;
     }
   };
 
@@ -147,6 +169,64 @@ export function ChatClient() {
     void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
   };
 
+  // R23 (#555): a message sent before a reload or a lost connection: the server still has the turn, fetch its reply.
+  useEffect(() => {
+    if (!durableTurns()) return;
+    const pending = readPending();
+    if (!pending) return;
+    let cancelled = false;
+    const abort = new AbortController();
+    setResuming(pending);
+    requestRef.current = pending.request_id;
+    setActiveRequest(pending.request_id);
+    void (async () => {
+      try {
+        const turn = await waitForTurn(pending.request_id, abort.signal);
+        if (cancelled) return;
+        if (turn && turn.state === "COMPLETED") {
+          const reply = turn.result ? asChatResponse(turn) : null;
+          // The transcript was written when the turn completed: reload it, unless the Human has moved to another chat.
+          const here = sessionRef.current === null || sessionRef.current === pending.session_id;
+          const reloaded = pending.session_id && here ? await openSession(pending.session_id) : false;
+          if (cancelled) return;
+          if (!reloaded && here && reply) {
+            setHistory((current) => [...current, { role: "user", content: pending.message }, { role: "assistant", content: reply.response, result: reply }]);
+          } else if (!reply && here) {
+            setLoadError("The reply to your last message was kept but could not be read back. Reload the chat to see it.");
+          }
+          writePending(null);
+          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        } else {
+          writePending(null);
+          setLoadError(turn === null ? "Your last message is no longer known to the server." : turn.state === "CANCELLED" ? "Your last message was cancelled." : "Your last message could not be answered. Send it again.");
+          setMessage((draft) => draft || pending.message);
+        }
+      } catch {
+        if (!cancelled) setLoadError("Could not reach the server to fetch the reply to your last message. Reload to try again.");
+      } finally {
+        if (!cancelled) {
+          requestRef.current = null;
+          setActiveRequest(null);
+          setResuming(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      abort.abort();
+    };
+    // Only on first render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Leaving the page stops the waiting loop (the server keeps the turn; a reload picks it up again).
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  const cancelTurn = () => {
+    // A cancel that comes too late (the reply is already kept) is refused by the server: the reply then simply arrives.
+    if (activeRequest) void api.cancelChatTurn(activeRequest).catch(() => undefined);
+  };
+
   const mutation = useMutation({
     mutationFn: async (body: ChatRequest) => {
       let id = sessionRef.current;
@@ -166,8 +246,33 @@ export function ChatClient() {
       }
       let result: ChatResponse;
       try {
-        result = await api.chat(id ? { ...body, chat_session_id: id } : body);
+        const full = id ? { ...body, chat_session_id: id } : body;
+        if (durableTurns()) {
+          // The server keeps this turn under our own id: closing or reloading the page does not lose the reply.
+          const lost = lostRef.current;
+          const requestId = lost && lost.message === body.message && lost.sessionId === id ? lost.requestId : newRequestId();
+          lostRef.current = null;
+          requestRef.current = requestId;
+          setActiveRequest(requestId);
+          writePending({ request_id: requestId, message: body.message, session_id: id });
+          abortRef.current = new AbortController();
+          try {
+            result = await sendTurn(full, requestId, abortRef.current.signal);
+          } catch (error) {
+            // Not a refusal and not a settled failure: the connection dropped, the turn may be alive on the server.
+            if (!(error instanceof TurnEnded || error instanceof TurnLost || error instanceof ApiError)) {
+              lostRef.current = { message: body.message, sessionId: id, requestId };
+            }
+            throw error;
+          }
+        } else {
+          result = await api.chat(full);
+        }
       } catch (error) {
+        if (durableTurns() && error instanceof ApiError && error.status === 404 && /not enabled/i.test(error.message)) {
+          // Built for durable turns but the server has them off: say so, and keep the chat.
+          throw new TurnLost("Durable chat turns are not enabled on the server (chat_turns.enabled is off).");
+        }
         // The session was deleted elsewhere: leave it, so the next send opens a new one.
         if (id && error instanceof ApiError && error.status === 404) {
           selectSession(null);
@@ -185,6 +290,8 @@ export function ChatClient() {
       return { turnId };
     },
     onError: (error, variables, context) => {
+      // A refusal or a settled failure ends the turn; a dropped connection leaves it for a reload to pick up again.
+      if (error instanceof TurnEnded || error instanceof TurnLost || error instanceof ApiError) writePending(null);
       // Mark the turn that did not get through, and give the draft back.
       if (context) {
         setHistory((current) =>
@@ -199,9 +306,12 @@ export function ChatClient() {
     },
     onSettled: () => {
       sentDraft.current = null;
+      requestRef.current = null;
+      setActiveRequest(null);
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
     onSuccess: (result) => {
+      writePending(null);
       const ticket = result.command_ticket;
       setHistory((current) => [
         ...current,
@@ -222,7 +332,7 @@ export function ChatClient() {
 
   const send = (text: string) => mutation.mutate({ message: text, attachments: [], debug: false });
   const submitDraft = () => {
-    if (!message.trim() || mutation.isPending) return;
+    if (!message.trim() || mutation.isPending || resuming) return;
     sentDraft.current = message;
     send(message);
     setMessage("");
@@ -307,11 +417,18 @@ export function ChatClient() {
             </div>
           ),
         )}
-        {mutation.isPending ? (
+        {resuming ? (
+          <div className="chat-bubble user" role="status" aria-label="Resuming your last message">
+            <strong>You</strong>
+            <p>{resuming.message}</p>
+          </div>
+        ) : null}
+        {mutation.isPending || resuming ? (
           <div className="chat-bubble assistant pending" role="status" aria-label="SUZKA is responding">
             <strong>SUZKA</strong>
             <span className="spinner" aria-hidden="true" />
             <span className="sr-only">SUZKA is responding…</span>
+            {durableTurns() && activeRequest ? <Button type="button" onClick={cancelTurn}>Cancel</Button> : null}
           </div>
         ) : null}
       </Card>
@@ -336,7 +453,7 @@ export function ChatClient() {
           }}
           placeholder="Send a message to PROJECT-SUZKA (Ctrl+Enter to send)"
         />
-        <Button disabled={mutation.isPending || !message.trim()} type="submit">{mutation.isPending ? "Sending" : "Send"}</Button>
+        <Button disabled={mutation.isPending || !!resuming || !message.trim()} type="submit">{mutation.isPending ? "Sending" : "Send"}</Button>
       </form>
 
       {mutation.error ? <p className="error">{mutation.error.message}</p> : null}

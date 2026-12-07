@@ -69,7 +69,9 @@ def test_a_turn_runs_to_completion_and_the_reply_is_read_back_from_memory(tmp_pa
         assert done["state"] == "COMPLETED" and done["attempt"] == 1
         assert done["result"]["response"] == "Visible API answer." and done["result"]["episode_id"].startswith("episode-")
         assert PRIVATE_SENTINEL not in json.dumps(done)  # the reply is the visible text, as the synchronous route returns it
-        assert episodes(client) == 1
+        sync = client.post("/api/chat", json={"message": "same shape", "attachments": []}).json()
+        assert (done["result"]["model_id"], done["result"]["adapter_id"]) == (sync["model"]["model_id"], sync["model"]["adapter_id"])  # what the screen shows
+        assert episodes(client) == 2
 
 
 def test_a_resend_is_the_same_turn_and_never_runs_twice(tmp_path: Path) -> None:

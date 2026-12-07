@@ -27,6 +27,22 @@ export type ChatResponse = {
   transcript_saved?: boolean | null;
 };
 
+// R23 durable chat turns (#555): the same reply, kept by the server under the client's own request id.
+export type ChatTurnResult = { episode_id: string; response: string; valence: number; arousal: number; experience_id: string | null; model_id: string | null; adapter_id: string | null };
+export type ChatTurnResponse = {
+  request_id: string;
+  attempt: number;
+  state: string; // QUEUED | RUNNING | PREPARED | COMPLETED | FAILED | CANCELLED
+  reason: string;
+  cancel_requested: boolean;
+  created_at: string;
+  updated_at: string;
+  result: ChatTurnResult | null;
+  result_unavailable: boolean;
+  command_ticket: CommandTicket | null;
+  incarnation: string | null;
+};
+
 export type RetrievedMemory = {
   db1_results: Array<{ id: string; user_input: string; response: string; record_type: string }>;
   db2_results: Array<{ id: string; text: string; record_type: string }>;
@@ -146,6 +162,9 @@ async function requestUrl<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   chat: (body: ChatRequest) => request<ChatResponse>("/api/chat", { method: "POST", body: JSON.stringify(body) }),
+  submitChatTurn: (body: ChatRequest & { request_id: string }) => request<ChatTurnResponse>("/api/chat/turns", { method: "POST", body: JSON.stringify(body) }),
+  chatTurn: (requestId: string) => request<ChatTurnResponse>(`/api/chat/turns/${encodeURIComponent(requestId)}`),
+  cancelChatTurn: (requestId: string) => request<ChatTurnResponse>(`/api/chat/turns/${encodeURIComponent(requestId)}/cancel`, { method: "POST" }),
   chatSessions: () => request<{ sessions: ChatSession[] }>("/api/chat/sessions"),
   createChatSession: () => request<ChatSession>("/api/chat/sessions", { method: "POST", body: JSON.stringify({}) }),
   chatSession: (sessionId: string) => request<ChatSessionDetail>(`/api/chat/sessions/${encodeURIComponent(sessionId)}`),
