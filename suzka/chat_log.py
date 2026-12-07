@@ -166,6 +166,13 @@ class ChatLogStore:
                 (row[0] or _title(user_text), now, session_id),
             )
 
+    def last_activity(self) -> str | None:
+        """The ``created_at`` of the newest transcript row (None when there is none): when the Human last chatted."""
+
+        with self._connect() as connection:
+            row = connection.execute("SELECT max(created_at) FROM chat_turns").fetchone()
+        return None if row is None else row[0]
+
     def rename_session(self, session_id: str, title: str) -> ChatSession:
         with self._connect() as connection:
             cursor = connection.execute(

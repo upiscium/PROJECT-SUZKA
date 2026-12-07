@@ -440,6 +440,8 @@ def test_cp7_registered_http_get_routes_match_source_audited_inventory(
             "/api/adapters",
             # #538: the evaluation records of one adapter, read from the result directory (nothing is trusted from them).
             "/api/adapters/{adapter_id}/evaluations",
+            # #526 stage 1: whether the moment looks right to learn (counts and states; reads the job store read-only).
+            "/api/training/opportunity",
             "/health",
             # IP-6b (#370 D1 2-2, D2 P1-4): reads only the R16 driver's
             # settled in-memory ticket results; no committed or live state.
