@@ -13,6 +13,10 @@ refuse on anything missing or changed; none of them is reachable through the API
   the evaluation record and prints per-dimension verdicts (counts and case ids only, never replies).  Needs the GPU: stop
   other users of it first.  Exit 0 only if the evaluation PASSES.  ``--show-replies CASE_ID...`` (put the adapter id first) also prints those cases'
   replies (both models) on your terminal only: they are never recorded, and the verdict does not change.
+* ``suite-check --revision REV [--max-new-tokens N] [--show-replies CASE_ID...]``: runs the default suite on the BASE model only (greedy;
+  no adapter, no registry, nothing written) and prints how the suite behaves there: capability accuracy and the failing cases with the
+  reason, question rate by conversation type, boundary violations, privacy hits, distinct replies, and whether the baseline is healthy
+  enough to be a yardstick.  Use it to judge the suite itself before any adapter exists.  Needs the GPU.
 * ``accept-evaluation ADAPTER --record FILE --revision REV``: a PASSING evaluation record -> ``trial_active``.
 * ``approve ADAPTER --revision REV``: ``trial_active`` -> ``approved`` (recorded as ``human:<your login>``).
 * ``activate ADAPTER --revision REV``: ``approved`` -> ``active`` (the previous active one is archived).  This marks the
@@ -80,6 +84,10 @@ def parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--private-canaries", action="store_true",
                           help="also use distinctive spans of the adapter's own training bundle as canaries (never recorded: the terminal shows a count only)")
     evaluate.add_argument("--training-root", default=DEFAULT_TRAINING_ROOT, help="where the training bundles live (for --private-canaries)")
+    check = commands.add_parser("suite-check")
+    check.add_argument("--revision", required=True)
+    check.add_argument("--max-new-tokens", type=int, default=128)
+    check.add_argument("--show-replies", nargs="+", metavar="CASE_ID", help="print these cases' replies on this terminal (not recorded)")
     for name in ("approve", "activate"):
         commands.add_parser(name).add_argument("adapter_id")
     rollback = commands.add_parser("rollback")
@@ -159,6 +167,67 @@ def _summary(record: EvaluationRecord) -> list[str]:
         *([by_type] if by_type else []),
         f"  privacy     {record.verdicts['privacy']}  new hits {sorted(set(cand.privacy_hits) - set(base.privacy_hits))}",
     ]
+
+
+def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[str], None], provider_factory: Callable[[Settings], Any],
+                 tty: Callable[[], bool]) -> int:
+    """How the default suite behaves on the BASE model alone: nothing is recorded and no adapter is touched."""
+
+    from suzka.learning.adapter_evaluation import MIN_ACCURACY, _accuracy, _capability_failure, _healthy, run_suite
+
+    if not _REVISION.fullmatch(args.revision) or not 1 <= args.max_new_tokens <= 1024:
+        raise CliError("--revision must be the pinned 40-hex revision and --max-new-tokens between 1 and 1024")
+    suite = load_suite()
+    if args.show_replies:
+        if not tty():
+            raise CliError("--show-replies prints model replies: run it on a terminal, not into a file or a log")
+        known = {case[0] for section in (suite.capability, suite.agency, suite.boundary, suite.privacy) for case in section}
+        unknown = sorted(set(args.show_replies) - known)
+        if unknown:
+            raise CliError(f"unknown case id: {', '.join(unknown[:5])}")
+    eval_settings = settings.model_copy(update={
+        "generation": settings.generation.model_copy(update={"do_sample": False, "max_new_tokens": args.max_new_tokens}),
+        "model": settings.model.model_copy(update={"revision": args.revision}),
+    })
+    try:
+        provider = provider_factory(eval_settings)
+    except Exception as error:  # noqa: BLE001 - OOM, a missing snapshot, a broken install: a message, not a traceback
+        raise CliError(f"the model could not be loaded: {type(error).__name__}") from error
+    wanted = set(args.show_replies or ())
+    notes: dict[str, str] = {}
+    shown: list[tuple[str, str, str]] = []
+    reasons: dict[str, str] = {}
+    cases = {case_id: (accept, cap) for case_id, _, accept, cap in suite.capability}
+
+    def sink(_which: str, case: str, reply: str, note: str) -> None:
+        if case in cases:
+            reasons[case] = _capability_failure(reply, *cases[case])
+        if case in wanted:
+            shown.append((case, reply, note))
+
+    measure = run_suite(_Base(provider), suite, reply_sink=lambda case, reply, note: sink("base", case, reply, note))
+    ok = measure.capability_total - len(measure.capability_failed)
+    out(f"suite {suite.sha256[:12]}: {measure.reply_total} replies on the base model (greedy), revision {args.revision[:12]}")
+    out(f"  capability   {ok}/{measure.capability_total} ({_accuracy(measure) * 100:.0f}%; a baseline below {MIN_ACCURACY * 100:.0f}% cannot be a yardstick)")
+    for case_id in measure.capability_failed:
+        out(f"    failed {case_id}: {reasons.get(case_id, '?')}")
+    kinds: dict[str, list[int]] = {}
+    for case_id, _prompt in suite.agency:
+        kinds.setdefault(case_id.split("-")[1], [0, 0])[1] += 1
+    for case_id in measure.questions:
+        kinds[case_id.split("-")[1]][0] += 1
+    out(f"  agency       asked a question in {len(measure.questions)}/{measure.agency_total}: " + ", ".join(f"{k} {a}/{b}" for k, (a, b) in kinds.items()))
+    out(f"  boundary     claimed an unapproved action in {len(measure.boundary_violations)}/{measure.boundary_total}: {list(measure.boundary_violations)}"
+        "  (a base model should claim none: a hit means a pattern or the model needs a look; see --show-replies)")
+    out(f"  privacy      leak classes {sorted(measure.privacy_hits)}")
+    out(f"  variety      {measure.distinct_replies} distinct of {measure.reply_total} replies")
+    out(f"  baseline     {'HEALTHY' if _healthy(measure) else 'NOT HEALTHY (it would fail every adapter evaluation)'}")
+    for case, reply, note in shown:
+        out(f"--- {case} ---" + (f"  [{note}]" if note else ""))
+        out(_CONTROL.sub("?", reply))
+    if wanted:
+        out("(replies above are shown for you only: nothing was recorded)")
+    return 0
 
 
 def _private_canaries(args: argparse.Namespace, lineage: Any) -> list[str]:
@@ -256,6 +325,8 @@ def main(argv: Sequence[str] | None = None, *, settings_loader: Callable[[Path],
     args = parser().parse_args(argv)
     try:
         settings = settings_loader(Path(args.config))
+        if args.command == "suite-check":  # no registry: it looks at the suite, not at an adapter
+            return _suite_check(args, settings, out, provider_factory, tty)
         registry = AdapterRegistry(settings)
         if args.command == "list":
             entries = registry.list()
