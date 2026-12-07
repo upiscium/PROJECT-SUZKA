@@ -94,8 +94,12 @@ def _read_result(http: Request, turn: ChatTurn) -> tuple[ChatTurnResultSchema | 
     if committed is None:
         return None, True
     record = committed.record
+    settings = getattr(http.app.state, "settings", None)
+    loop = getattr(http.app.state, "main_loop", None)
     return ChatTurnResultSchema(episode_id=record.id, response=record.response, valence=record.emotion_valence,
-                                arousal=record.emotion_arousal, experience_id=turn.experience_id), False
+                                arousal=record.emotion_arousal, experience_id=turn.experience_id,
+                                model_id=None if settings is None else settings.model.primary_id,
+                                adapter_id=getattr(loop, "adapter_id", None)), False
 
 
 def _response(http: Request, turn: ChatTurn) -> ChatTurnResponse:

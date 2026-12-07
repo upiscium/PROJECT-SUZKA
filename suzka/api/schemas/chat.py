@@ -125,6 +125,10 @@ class ChatTurnResultSchema(BaseModel):
     valence: float
     arousal: float
     experience_id: str | None = None
+    # What the Chat screen shows next to a reply (the same as the synchronous response's ``model``): the configured base model
+    # and the adapter attached right now (not stored per turn: after a restart it is the current one).
+    model_id: str | None = None
+    adapter_id: str | None = None
 
 
 class ChatTurnResponse(BaseModel):
