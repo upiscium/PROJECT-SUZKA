@@ -15,6 +15,7 @@ from suzka.learning.training_opportunity import (
     MIN_IDLE_MINUTES,
     MIN_NEW_EPISODES,
     assess,
+    facts_from_records,
     gpu_memory,
     read_job_facts,
 )
@@ -35,7 +36,7 @@ def training_opportunity(
     except ChatLogUnavailable:
         last_chat = None
     opportunity = assess(
-        episode_times=[record.created_at for record in memory._get_unarchived_episodic_records()],  # noqa: SLF001 - what SLEEP itself reads
+        episodes=facts_from_records(memory._get_unarchived_episodic_records()),  # noqa: SLF001 - what SLEEP itself reads
         last_training_utc=last_training, job_active=active, last_chat_utc=last_chat,
         journal_admits=admission_gate(settings)(), gpu=gpu_memory(), job_state_known=known,
     )

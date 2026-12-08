@@ -164,14 +164,14 @@ def cmd_opportunity(settings: Settings, paths: Paths, memory: MemoryReader, out:
     """Is this a good moment to learn?  Read-only (#526 stage 1): counts and states, never text."""
 
     from suzka.chat_log import ChatLogStore
-    from suzka.learning.training_opportunity import assess, describe, gpu_memory, read_job_facts
+    from suzka.learning.training_opportunity import assess, describe, facts_from_records, gpu_memory, read_job_facts
 
     last_training, active, known = read_job_facts(paths.store)
     try:
         last_chat = ChatLogStore(settings.chat_log.path).last_activity() if Path(settings.chat_log.path).exists() else None
     except Exception:  # noqa: BLE001 - an unreadable log is "no chat seen", not a failure of this report
         last_chat = None
-    opportunity = assess(episode_times=[r.created_at for r in memory.unarchived()], last_training_utc=last_training, job_active=active,
+    opportunity = assess(episodes=facts_from_records(memory.unarchived()), last_training_utc=last_training, job_active=active,
                          last_chat_utc=last_chat, journal_admits=admission_gate(settings)(), gpu=gpu_memory(), job_state_known=known)
     for line in describe(opportunity):
         out(line)

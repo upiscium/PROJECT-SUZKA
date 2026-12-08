@@ -8,6 +8,10 @@ class TrainingOpportunityResponse(BaseModel):
     blockers: list[str]
     unarchived_episodes: int
     new_episodes: int
+    usable_new_episodes: int
+    short_new_episodes: int
+    repeated_new_episodes: int
+    stock_opening_new_episodes: int
     last_training_utc: str | None = None
     days_since_training: float | None = None
     training_job_active: bool
