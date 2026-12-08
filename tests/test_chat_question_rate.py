@@ -159,7 +159,7 @@ def test_extreme_timestamps_are_counted_as_unusable_not_a_crash(tmp_path, capsys
     assert code == 0 and "unusable_rows\t1" in out and "overall\tquestions=2\treplies=2" in out
     assert SECRET not in out + err
     code, out, err = run(capsys, str(path), "--deploy", "9999-12-31T23:59:59+00:00", "--utc-offset-hours", "9")
-    assert code == 2 and SECRET not in out + err  # an out-of-range deploy instant is a fixed usage error, not a traceback
+    assert code == 3 and "Traceback" not in out + err and SECRET not in out + err  # an out-of-range deploy instant is a fixed error, not a traceback
 
 
 def test_a_wal_mode_copy_is_opened_without_creating_files_next_to_it(tmp_path, capsys):
