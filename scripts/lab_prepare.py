@@ -88,13 +88,23 @@ def _r19_overrides(raw: dict[str, Any]) -> None:
     raw["r19"] = section
 
 
+# The frontend a person starts next to the lab API to try the durable chat page (`next dev -p 3101`); the lab API must accept its origin.
+LAB_FRONTEND_ORIGINS = ("http://127.0.0.1:3101", "http://localhost:3101")
+
+
 def _chat_turns_overrides(raw: dict[str, Any]) -> None:
-    """Switch the durable chat turns (R23) on in the raw lab dict, keeping the other chat_turns settings."""
+    """Switch the durable chat turns (R23) on in the raw lab dict, keeping the other chat_turns settings, and let the lab API be
+    called from the lab frontend origin (CORS), in the LAB config only."""
 
     section = raw.get("chat_turns")
     section = dict(section) if isinstance(section, dict) else {}
     section["enabled"] = True
     raw["chat_turns"] = section
+    api = raw.get("api")
+    api = dict(api) if isinstance(api, dict) else {}
+    origins = list(api.get("cors_origins") or [])
+    api["cors_origins"] = origins + [origin for origin in LAB_FRONTEND_ORIGINS if origin not in origins]
+    raw["api"] = api
 
 
 def _r19_problems(settings: Any) -> list[str]:
@@ -210,6 +220,11 @@ def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
         problems.extend(_r19_problems(settings))
     if chat_turns and not settings.chat_turns.enabled:
         problems.append("lab chat_turns.enabled is not true")
+    if chat_turns:
+        from suzka.config.schema import is_loopback_host
+
+        if not is_loopback_host(settings.api.host):  # the lab API is for the Human's own browser: loopback only
+            problems.append(f"lab api.host {settings.api.host} is not loopback")
     registry = lab / settings.adapter_registry.path
     if registry.exists():
         for text in _strings(json.loads(registry.read_text(encoding="utf-8"))):

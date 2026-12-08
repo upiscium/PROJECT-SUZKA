@@ -19,7 +19,8 @@
 #   ssh -L PORT:127.0.0.1:PORT <host>   then   http://localhost:PORT/api/r18/approve
 # Without --r18 the lab is unchanged.
 #
-# --chat-turns switches the durable chat turns (R23, POST /api/chat/turns) on in the LAB config only; the deployed code
+# --chat-turns switches the durable chat turns (R23, POST /api/chat/turns) on in the LAB config only, and lets the lab API be called
+# from http://127.0.0.1:3101 / http://localhost:3101 (a `next dev -p 3101` pointed at the lab port); the deployed code
 # must already contain R23 (it is disabled by default there). Production config is only read.
 #
 # --r19 rehearses R19 before it is enabled in production. R19 on in the LAB
