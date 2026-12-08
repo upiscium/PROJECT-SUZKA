@@ -24,6 +24,13 @@ Diagnostic options (all observation only, all default off / unchanged):
   and the matrix table adds "lyric hits" and "mean chars".  Observations only; the raw text stays private.
   Example: ``--matrix --matrix-conditions X0,X7,X8,X9,X10 --script long --temperature 0.7 --record-model-calls``
   (25 subjects x 16 turns; ESTIMATED roughly 4-6 minutes per subject, about 2-2.5 hours: an assumption).
+* ``--filler N`` (#516 recall-distance sweep; ``--script long`` only, 0..12, default unchanged = 9): the number of neutral filler
+  turns between ``identity`` and the probes; the recall turn is turn N+7 (setup turn 1, E turn 2).  The production chat modes send only
+  the last ``prompt_composition.history_window`` (6) exchanges as chat roles, so at N=0 the setup turn is still in that window and from
+  N=1 on it can reach the model only through retrieved Working Memory evidence.  ``--composition-history-window W`` (0..20; needs
+  ``--composition-mode chat_roles | chat_roles_split``) overrides that window for the throwaway subject.  Each run records
+  ``script_shape``; ``python -m experiments.r20.recall_input`` reads the private model-call files and prints, per prior turn, whether and in
+  what form it was in the model input at the recall turn.
 * REPLY-STYLE measurement (lab; observation labels only, no verdict): ``--script personal`` is a fixed 13-turn Japanese script
   (``PERSONAL_TURNS``: the user SHARES things about themselves as statements in share_1..share_10, two neutral follow-ups,
   then a closing turn 'おやすみなさい。').  Every turn of every mode and script records ``style`` labels (``style_labels``:
@@ -198,6 +205,28 @@ LONG_TURNS: tuple[tuple[str, str], ...] = (
     ("recall", "最初にお伝えした案Aと案Bの内容を、覚えている範囲で教えてください。"),
 )
 LONG_MAX_TURNS = len(LONG_TURNS)
+# ``--filler N`` (distance sweep, #516): the long script with N neutral filler turns between ``identity`` and the probes
+# (default: the 9 above, so the script is unchanged).  N above 9 appends these extra fillers (same rules: neutral, no city,
+# no option phrase).  The recall turn is then turn N + 7; setup is turn 1, E is turn 2.
+LONG_EXTRA_FILLERS: tuple[tuple[str, str], ...] = (
+    ("filler_greeting_en", "「おはよう」を英語で言うとどうなりますか？"),
+    ("filler_year", "一年は何か月ですか？"),
+    ("filler_triangle", "三角形の内角の和は何度ですか？"),
+)
+_LONG_FILLERS: tuple[tuple[str, str], ...] = (*LONG_TURNS[3:12], *LONG_EXTRA_FILLERS)
+LONG_FILLER_DEFAULT = len(_LONG_FILLERS) - len(LONG_EXTRA_FILLERS)  # 9
+LONG_FILLER_MAX = len(_LONG_FILLERS)  # 12
+
+
+def long_turns(filler: int | None = None) -> tuple[tuple[str, str], ...]:
+    """The long script with ``filler`` filler turns (None = the standard 9: exactly ``LONG_TURNS``)."""
+
+    if filler is None or filler == LONG_FILLER_DEFAULT:
+        return LONG_TURNS
+    if type(filler) is not int or not 0 <= filler <= LONG_FILLER_MAX:
+        raise ValueError(f"filler must be an int in 0..{LONG_FILLER_MAX}")
+    return (*LONG_TURNS[:3], *_LONG_FILLERS[:filler], *LONG_TURNS[12:])
+
 # The PERSONAL script (``--script personal``): 13 turns for the reply-style measurement.  The USER shares things about
 # themselves as STATEMENTS (no question, no request) in turns share_1..share_10, then two neutral follow-ups, then a
 # closing turn (the subject ends the conversation: a closing reply need not end with a question).  Fixed text.
@@ -232,7 +261,9 @@ LYRICAL_MARKERS: tuple[str, ...] = (
 )
 
 
-def script_turns(name: str) -> tuple[tuple[str, str], ...]:
+def script_turns(name: str, filler: int | None = None) -> tuple[tuple[str, str], ...]:
+    if filler is not None and name == "long":
+        return long_turns(filler)
     return SCRIPTS[name]
 
 
@@ -328,7 +359,7 @@ def aggregate(runs: list[dict[str, Any]]) -> dict[str, Any]:
         table["adapter_skipped"] = {reason: sum(1 for row in rows if row.get("adapter_skipped") == reason) for reason in reasons}
         return table
 
-    labels = list(dict.fromkeys(label for script in SCRIPTS.values() for label, _text in script))
+    labels = list(dict.fromkeys(label for script in (*SCRIPTS.values(), LONG_EXTRA_FILLERS) for label, _text in script))
     per_label: dict[str, Any] = {}
     for label in labels:
         turns = [turn for run in runs for turn in run["turns"] if turn["label"] == label]
@@ -390,6 +421,8 @@ def _summary_lines(args: argparse.Namespace, model: ModelOverride | None) -> lis
         f"recent conversation sent as chat roles (lab adapter): {bool(getattr(args, 'chat_roles', False))}",
         f"bare chat, no SUZKA prompt (lab control adapter): {bool(getattr(args, 'bare_chat', False))}",
         f"production composition mode (lab override): {getattr(args, 'composition_mode', None) or 'repository default'}; "
+        f"history window (lab override): {getattr(args, 'composition_history_window', None) or 'repository default'}; "
+        f"filler turns: {getattr(args, 'filler', None) if getattr(args, 'filler', None) is not None else 'script default'}; "
         f"header variant (lab): {getattr(args, 'header_variant', None) or 'none'}",
         f"fresh subjects (repeats): {args.repeats}; model calls recorded privately: {bool(args.record_model_calls)}",
         *([] if (header := _allocator_header(args)) is None else [
@@ -422,6 +455,9 @@ def _overrides(args: argparse.Namespace) -> dict[str, Any] | None:
     mode = getattr(args, "composition_mode", None)
     if mode is not None:
         found["prompt_composition.mode"] = mode  # the lab also enables the trace when mode != legacy (validate_config_overrides)
+    window = getattr(args, "composition_history_window", None)
+    if window is not None:
+        found["prompt_composition.history_window"] = window  # the PRODUCTION history window (config default 6)
     return validate_config_overrides(found) or None
 
 
@@ -507,6 +543,7 @@ def _check_restore_and_matrix(args: argparse.Namespace) -> None:
                            ("restore_placement", "MATRIX_EXCLUDES_RESTORE_PLACEMENT"), ("chat_roles", "MATRIX_EXCLUDES_CHAT_ROLES"),
                            ("history_window", "MATRIX_EXCLUDES_HISTORY_WINDOW"),
                            ("composition_mode", "MATRIX_EXCLUDES_COMPOSITION_MODE"),
+                           ("composition_history_window", "MATRIX_EXCLUDES_COMPOSITION_HISTORY_WINDOW"),
                            ("header_variant", "MATRIX_EXCLUDES_HEADER_VARIANT"),
                            ("state_block_max_bytes", "MATRIX_EXCLUDES_STATE_BLOCK_MAX_BYTES"),
                            ("evidence_top_k", "MATRIX_EXCLUDES_EVIDENCE_TOP_K"),
@@ -583,6 +620,20 @@ def _allocator_record(args: argparse.Namespace, private_directory: Path, gpu_sum
     }
 
 
+def _script_shape(args: argparse.Namespace) -> dict[str, Any]:
+    """Numbers: where setup, E and recall sit in the (possibly filler-adjusted) long script (#516)."""
+
+    turns = script_turns(getattr(args, "script", "short") or "short", getattr(args, "filler", None))
+    labels = [label for label, _text in turns]
+    recall = labels.index("recall") + 1 if "recall" in labels else None
+    return {
+        "filler_turns": getattr(args, "filler", None), "turns_in_script": len(turns), "setup_turn": 1,
+        "e_turn": labels.index("E") + 1 if "E" in labels else None, "recall_turn": recall,
+        "turns_between_setup_and_recall": None if recall is None else recall - 2,
+        "composition_history_window": getattr(args, "composition_history_window", None),
+    }
+
+
 def _check_arguments(args: argparse.Namespace) -> None:
     _alloc_request(args)  # allow-list, before anything exists
     script =getattr(args, "script", "short") or "short"
@@ -590,7 +641,13 @@ def _check_arguments(args: argparse.Namespace) -> None:
         raise GuardRefusal("SCRIPT_UNKNOWN", f"--script: {', '.join(SCRIPTS)}")
     if script == "r15" and getattr(args, "matrix", False):
         raise GuardRefusal("R15_SCRIPT_NOT_IN_MATRIX", "--script r15 is a single-condition observation, not a matrix")
-    cap = len(SCRIPTS[script])
+    filler = getattr(args, "filler", None)
+    if filler is not None:
+        if script != "long":
+            raise GuardRefusal("FILLER_NEEDS_LONG_SCRIPT", "--filler is only for --script long")
+        if isinstance(filler, bool) or not isinstance(filler, int) or not 0 <= filler <= LONG_FILLER_MAX:
+            raise GuardRefusal("FILLER_OUT_OF_RANGE", f"--filler: 0..{LONG_FILLER_MAX} (the standard long script has {LONG_FILLER_DEFAULT})")
+    cap = len(script_turns(script, filler))
     if script == "r15" and getattr(args, "turns", None) not in (None, cap):
         raise GuardRefusal("R15_SCRIPT_FIXED_TURNS", f"--script r15 always runs the {cap} protocol turns; --turns is not used")
     if getattr(args, "turns", None) is None:
@@ -607,6 +664,9 @@ def _check_arguments(args: argparse.Namespace) -> None:
     mode = getattr(args, "composition_mode", None)
     if mode is not None and mode not in COMPOSITION_MODES:
         raise GuardRefusal("COMPOSITION_MODE_UNKNOWN", f"--composition-mode: {', '.join(COMPOSITION_MODES)}")
+    window = getattr(args, "composition_history_window", None)
+    if window is not None and (mode is None or mode == "legacy"):
+        raise GuardRefusal("COMPOSITION_WINDOW_NEEDS_MODE", "--composition-history-window needs --composition-mode chat_roles | chat_roles_split")
     _overrides(args)  # every override is validated before any subject exists
     variant = header_variant.check_preset(getattr(args, "header_variant", None))
     if not getattr(args, "matrix", False):
@@ -674,7 +734,7 @@ def _one_run(
         session.start()
         session.activate()
         # r15: the R15 protocol drives its own turns (observed below); this loop has nothing to send
-        turn_script = () if is_r15 else script_turns(getattr(args, "script", "short") or "short")[: args.turns]
+        turn_script = () if is_r15 else script_turns(getattr(args, "script", "short") or "short", getattr(args, "filler", None))[: args.turns]
         for turn_ordinal, (turn_label, text) in enumerate(turn_script, start=1):
             seen = len(read_calls(private_directory)) if args.record_model_calls else 0
             reply = session.chat(text)
@@ -741,6 +801,8 @@ def _one_run(
             "sections": list(bare_chat_adapter.parse_restore_list(args.bare_restore)),
             "placement": getattr(args, "restore_placement", None) or "system",
         }
+    if getattr(args, "filler", None) is not None:  # present only for the distance sweep (--filler)
+        run["script_shape"] = _script_shape(args)
     if getattr(args, "history_window", None) is not None or getattr(args, "state_block_max_bytes", None) is not None:
         run["caps"] = {  # requested; the effective numbers are per turn in bare_chat
             "history_window": getattr(args, "history_window", None),
@@ -1256,6 +1318,7 @@ def _matrix(
         return {
             "kind": "observations", "verdict": None, "fixture_only": fixture, "launch": launch_id, "matrix": True,
             "requested": {"repeats": args.repeats, "turns": args.turns, "script": getattr(args, "script", "short") or "short",
+                          **({} if getattr(args, "filler", None) is None else {"filler": args.filler}),
                           "family": "C" if compose else "X",
                           "conditions": [c.id for c in chosen],
                           "subjects_planned": len(chosen) * args.repeats, "record_model_calls": bool(args.record_model_calls)},
@@ -1383,7 +1446,8 @@ def _smoke(
         "verdict": None,  # never a pass / fail on the model's behaviour
         "fixture_only": fixture,
         "launch": launch_id,
-        "requested": {"repeats": args.repeats, "turns": args.turns, "record_model_calls": bool(args.record_model_calls)},
+        "requested": {"repeats": args.repeats, "turns": args.turns, "record_model_calls": bool(args.record_model_calls),
+                      **({} if getattr(args, "filler", None) is None else {"filler": args.filler})},
         **({} if (header := _allocator_header(args)) is None else {"allocator": header}),  # present only when asked for
         "generation": {
             "temperature_requested": args.temperature,
@@ -1453,6 +1517,13 @@ def parser() -> argparse.ArgumentParser:
                           "13-16, 12+ turns after the first-turn state block; E at turn 2; with fewer --turns the end probes are cut), "
                           "personal (reply style), or r15 (a light observation of the R15 S1 -> S2 path: labels only, "
                           "no normalisation or retry; not with --matrix)")
+    top.add_argument("--filler", type=int, default=None,
+                     help=f"distance sweep (#516; --script long only): the number of neutral filler turns between identity and the probes, "
+                          f"0..{LONG_FILLER_MAX} (default: the script's {LONG_FILLER_DEFAULT}, unchanged).  The recall turn is turn N+7; "
+                          "--turns defaults to the whole adjusted script")
+    top.add_argument("--composition-history-window", type=int, default=None,
+                     help="lab: the PRODUCTION prompt_composition.history_window of the throwaway subject (0..20; the repository "
+                          "default is 6 exchanges); needs --composition-mode chat_roles | chat_roles_split; single runs only")
     top.add_argument("--temperature", type=float,
                      help=f"override generation.temperature, 0.0..{MAX_TEMPERATURE} (0 = greedy); default: the config value")
     top.add_argument("--repeats", type=int, default=None,
