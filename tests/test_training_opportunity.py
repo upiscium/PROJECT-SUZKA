@@ -74,6 +74,21 @@ def test_short_replies_repeated_inputs_and_stock_openings_are_not_counted_as_usa
     assert op.assess(**ready_inputs(episodes=good + short + repeat + stock + many(1, minutes_ago=1500))).ready  # one more usable: 20
 
 
+def test_which_copy_of_a_repeated_input_stays_does_not_depend_on_the_order_given() -> None:
+    older = op.EpisodeFacts(iso(500), 150, "in-same", "open-old")
+    newer = op.EpisodeFacts(iso(100), 150, "in-same", "open-new")
+    base = many(19)
+    forward = op.assess(**ready_inputs(episodes=base + [older, newer]))
+    backward = op.assess(**ready_inputs(episodes=base + [newer, older]))
+    assert (forward.usable_new_episodes, forward.repeated_new_episodes) == (backward.usable_new_episodes, backward.repeated_new_episodes) == (20, 1)
+
+
+def test_a_short_reply_is_only_counted_as_short_even_when_its_input_repeats() -> None:
+    probe = [op.EpisodeFacts(iso(50 + i), 10, "in-probe", f"open-p{i}") for i in range(3)]
+    result = op.assess(**ready_inputs(episodes=many(20) + probe))
+    assert (result.short_new_episodes, result.repeated_new_episodes, result.usable_new_episodes) == (3, 0, 20)
+
+
 def test_a_stock_opening_needs_four_episodes_to_count_as_stock() -> None:
     three = [op.EpisodeFacts(iso(100 + i), 150, f"in-t{i}", "open-three") for i in range(3)]
     result = op.assess(**ready_inputs(episodes=many(20) + three))

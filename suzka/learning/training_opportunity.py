@@ -150,7 +150,7 @@ def assess(*, episodes: Iterable[EpisodeFacts], last_training_utc: str | None, j
     long_enough = [fact for fact in fresh if fact.response_chars >= MIN_RESPONSE_CHARS]
     seen: set[str] = set()
     distinct = []
-    for fact in long_enough:  # the first of each input stays, later ones are repeats
+    for fact in sorted(long_enough, key=lambda item: item.created_at):  # the EARLIEST of each input stays (input order does not matter)
         if fact.input_key in seen:
             continue
         seen.add(fact.input_key)
