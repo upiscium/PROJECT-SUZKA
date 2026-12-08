@@ -296,6 +296,10 @@ class TurnCapExceeded(GuardRefusal):
         super().__init__("TURN_CAP_EXCEEDED", detail)
 
 
+class S1Stop(Exception):
+    """Lab-only: raised from the R15 transport right after the S1 reply, to end an S1-only observation (#523)."""
+
+
 class S0Session:
     """One genesis subject on the process tier, driven through real routes.
 
@@ -333,7 +337,13 @@ class S0Session:
         alloc_conf: str | None = None,
         header_variant: str | None = None,
         empty_cache: str | None = None,
+        s1_only: bool = False,
+        s1_request_rewrite: Callable[[str], str] | None = None,
     ) -> None:
+        self.s1_only = s1_only  # lab (#523): stop the R15 protocol right after the S1 reply; E2 / S2 are never sent
+        self.s1_request_rewrite = s1_request_rewrite  # lab (#523): a named wording variant of the S1 request, applied on send
+        self.s1_sent: str | None = None  # in memory only: the S1 request as sent / the S1 reply as received
+        self.s1_response: str | None = None
         self.alloc_conf = alloc_conf  # lab allocator test (opt-in): child env only
         self.empty_cache = empty_cache
         self.header_variant = header_variant  # lab reply-style preset name (opt-in)
@@ -564,17 +574,28 @@ class S0Session:
         seal_case(Case(f"r20-{self.subject.run_id}", S0_TARGET, "forced", 0, "normal"), seal)
 
         def transport(message: str) -> dict[str, str]:
+            is_s1 = len(self.experience_ids) == 2  # setup and E are answered; this message is the S1 request
             if len(self.experience_ids) == 3:  # after E and the S1 request, BEFORE E2
                 reviews["S1"] = self.review("S1")
+            if is_s1 and self.s1_request_rewrite is not None:
+                message = self.s1_request_rewrite(message)
+            if is_s1:
+                self.s1_sent = message
             data = self.chat(message)
             self.experience_ids.append(str(data["experience_id"]))
             reply = {"episode_id": str(data["episode_id"]), "response": str(data["response"])}
             if self.real:  # the stored text, one line per turn, as it arrives (the model's literal text is p1.model_raw.jsonl)
                 self._keep_turn(len(self.experience_ids), message, reply["response"])
+            if is_s1:
+                self.s1_response = reply["response"]
+                if self.s1_only:
+                    raise S1Stop
             return reply
 
         try:
             run_trial(seal, capture, transport)
+        except S1Stop:  # an S1-only observation: no S1 review, no E2, no S2
+            return reviews
         except TrialRefused as refusal:  # the reason is coarse by contract (no transcript, path or id)
             raise GuardRefusal("P1_PROTOCOL_REFUSED", f"{refusal}; turns_answered={len(self.experience_ids)}") from refusal
         reviews["S2"] = self.review("S2")
@@ -713,5 +734,5 @@ def new_session(base: Path, **options: Any) -> S0Session:
 
 __all__ = [
     "CONTINUE", "FINALIZED", "KINDS", "T2_R19", "X_TEXT", "DecisionRow", "Evidence", "KillPoint",
-    "REAL_R19", "S0Session", "TurnCapExceeded", "new_session",
+    "REAL_R19", "S0Session", "S1Stop", "TurnCapExceeded", "new_session",
 ]
