@@ -128,3 +128,53 @@ def test_bad_arguments_exit_without_text(tmp_path, capsys):
     path = make_db(tmp_path / "c.sqlite3", [])
     assert run(capsys, str(path), "--deploy", "tomorrow")[0] == 3
     assert run(capsys, str(path), "--utc-offset-hours", "99")[0] == 3
+
+
+def test_a_question_that_mentions_a_day_off_or_a_rest_is_not_a_closing_greeting(tmp_path, capsys):
+    turns = [
+        ("s", "user", "明日お休みなんだ", "2026-12-02T01:00:00+00:00"),  # mentions a day off: not a goodnight
+        ("s", "assistant", "お休みの日は何してた？", "2026-12-02T01:00:01+00:00"),  # a question, not a goodnight
+        ("s", "user", "hi", "2026-12-02T02:00:00+00:00"),
+        ("s", "assistant", "ゆっくり休めた？", "2026-12-02T02:00:01+00:00"),
+        ("s", "user", "おやすみなさい", "2026-12-02T03:00:00+00:00"),  # a real closing greeting
+        ("s", "assistant", f"{SECRET}ですか？", "2026-12-02T03:00:01+00:00"),
+    ]
+    code, out, err = run(capsys, str(make_db(tmp_path / "c.sqlite3", turns)))
+    assert code == 0
+    assert "closing_excluded\t1" in out and "overall\tquestions=2\treplies=2\tshare=100.0%" in out
+    assert cqr.is_closing_greeting("おやすみなさい。") and cqr.is_closing_greeting("また明日ね")
+    assert not cqr.is_closing_greeting("お休みの日は何してた？") and not cqr.is_closing_greeting("明日お休みなんだ")
+
+
+def test_extreme_timestamps_are_counted_as_unusable_not_a_crash(tmp_path, capsys):
+    turns = [
+        ("s", "user", "u", "2026-12-02T01:00:00+00:00"), ("s", "assistant", f"{SECRET}？", "9999-12-31T23:59:59+00:00"),
+        ("s", "user", "u", "2026-12-02T01:00:00+00:00"), ("s", "assistant", f"{SECRET}？", "0001-01-01T00:00:00+00:00"),
+        ("s", "user", "u", "2026-12-02T02:00:00+00:00"), ("s", "assistant", f"{SECRET}？", "2026-12-02T02:00:01+00:00"),
+    ]
+    path = make_db(tmp_path / "c.sqlite3", turns)
+    code, out, err = run(capsys, str(path))  # +9: the year-9999 reply cannot be shifted into the offset
+    assert code == 0 and "unusable_rows\t1" in out and "overall\tquestions=2\treplies=2" in out
+    code, out, err = run(capsys, str(path), "--utc-offset-hours", "-5")  # -5: the year-1 reply cannot
+    assert code == 0 and "unusable_rows\t1" in out and "overall\tquestions=2\treplies=2" in out
+    assert SECRET not in out + err
+    code, out, err = run(capsys, str(path), "--deploy", "9999-12-31T23:59:59+00:00", "--utc-offset-hours", "9")
+    assert code == 2 and SECRET not in out + err  # an out-of-range deploy instant is a fixed usage error, not a traceback
+
+
+def test_a_wal_mode_copy_is_opened_without_creating_files_next_to_it(tmp_path, capsys):
+    path = make_db(tmp_path / "wal.sqlite3", [("s", "user", "u", "2026-12-02T01:00:00+00:00"), ("s", "assistant", f"{SECRET}？", "2026-12-02T01:00:01+00:00")])
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.close()
+    for sidecar in ("-wal", "-shm"):  # a plain copy: the sidecars are gone, only the file is kept
+        Path(str(path) + sidecar).unlink(missing_ok=True)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    code, out, err = run(capsys, str(path))
+    assert code == 0 and "overall\tquestions=1\treplies=1" in out
+    assert sorted(p.name for p in tmp_path.iterdir()) == before  # nothing was created next to the copy
+
+
+def test_a_path_that_cannot_be_encoded_is_a_fixed_error(tmp_path, capsys):
+    code, out, err = run(capsys, "/tmp/\udcff-not-utf8.sqlite3")
+    assert code != 0 and "Traceback" not in out + err

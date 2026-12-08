@@ -62,8 +62,11 @@ class MeasureError(Exception):
 def is_closing_greeting(text: str) -> bool:
     """Whether a turn is a short closing greeting (``おやすみなさい。`` and the like)."""
 
+    if ends_with_question(text):  # "お休みの日は何してた？" is a question about a day off, not a goodnight
+        return False
     core = _TRIM.sub("", text)
-    return 0 < len(core) <= CLOSING_MAX_CHARS and any(marker in core for marker in CLOSING_MARKERS)
+    # the marker must open or close the turn: "明日お休みなんだ" merely mentions a day off
+    return 0 < len(core) <= CLOSING_MAX_CHARS and any(core.startswith(m) or core.endswith(m) for m in CLOSING_MARKERS)
 
 
 def _open_readonly(path_text: str) -> sqlite3.Connection:
@@ -76,10 +79,11 @@ def _open_readonly(path_text: str) -> sqlite3.Connection:
         raise MeasureError("database path is a symlink: refused")
     if not stat.S_ISREG(info.st_mode):
         raise MeasureError("database path is not a regular file: refused")
-    uri = "file:" + quote(str(path.resolve())) + "?mode=ro"
     try:
+        # immutable=1: the file is a COPY nobody writes, so SQLite creates no -wal / -shm next to it even for a WAL-mode database
+        uri = "file:" + quote(str(path.resolve())) + "?mode=ro&immutable=1"
         return sqlite3.connect(uri, uri=True)
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeEncodeError):
         raise MeasureError("database could not be opened read-only") from None
 
 
@@ -88,19 +92,19 @@ def _parse_when(value: object, offset: timezone) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(offset)
+    except (ValueError, OverflowError):  # unparseable, or too close to year 1 / 9999 to shift into the offset
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(offset)
 
 
 def parse_deploy(text: str, offset: timezone) -> datetime:
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        return parsed.replace(tzinfo=offset) if parsed.tzinfo is None else parsed.astimezone(offset)
+    except (ValueError, OverflowError):
         raise MeasureError("--deploy is not an ISO date or datetime") from None
-    return parsed.replace(tzinfo=offset) if parsed.tzinfo is None else parsed.astimezone(offset)
 
 
 class Tally:
@@ -155,7 +159,7 @@ def measure(connection: sqlite3.Connection, deploy: datetime, offset: timezone) 
             asked = ends_with_question(content)
             day = when.date()
             for tally in (result.overall, result.before if when < deploy else result.after, result.by_day[day],
-                          result.by_week[day - timedelta(days=day.weekday())]):
+                          result.by_week[day - timedelta(days=day.weekday())]):  # date.min is a Monday: this cannot underflow
                 tally.add(asked)
     except sqlite3.Error:
         raise MeasureError("database is malformed or lacks the chat_turns table") from None
