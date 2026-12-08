@@ -11,19 +11,49 @@ until the inference model can be unloaded on its own (a later stage), freeing th
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 import os
 import shutil
 import sqlite3
 import subprocess
-from typing import Final
+from typing import Any, Final
+
+from suzka.learning.training_governance import normalize_for_scan
 
 MIN_NEW_EPISODES: Final = 20
 MIN_IDLE_MINUTES: Final = 30
+MIN_RESPONSE_CHARS: Final = 40  # a shorter reply is a probe or a broken reply, not something to learn from
+OPENING_CHARS: Final = 12
+STOCK_OPENING_COUNT: Final = 4  # a reply opening shared by this many new episodes is a stock phrase
 GPU_NEEDED_MIB: Final = 14 * 1024  # what a QLoRA run wanted on the measured model (R21d), with room
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeFacts:
+    """What the opportunity check keeps of one episode: when, how long the reply is, and hashes of the input and of the reply's
+    opening (to see repeats).  Never the text."""
+
+    created_at: str
+    response_chars: int
+    input_key: str
+    opening_key: str
+
+
+def _key(text: str) -> str:
+    return hashlib.sha256(normalize_for_scan(text).strip().casefold().encode("utf-8")).hexdigest()[:16]
+
+
+def facts_from_records(records: Iterable[Any]) -> list[EpisodeFacts]:
+    out = []
+    for record in records:
+        response = normalize_for_scan(str(record.response)).strip()
+        out.append(EpisodeFacts(str(record.created_at), len(response), _key(str(record.user_input)), _key(response[:OPENING_CHARS])))
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +62,10 @@ class Opportunity:
     blockers: tuple[str, ...]  # JOB_STATE_UNKNOWN / TRAINING_ACTIVE / JOURNAL_SOFT_BAND / CHAT_ACTIVE / FEW_NEW_EPISODES
     unarchived_episodes: int
     new_episodes: int  # created after the last completed training (all unarchived ones when none ran)
+    usable_new_episodes: int  # of those: not a short reply, not a repeated input, not a stock reply opening (a rough guide, not a verdict)
+    short_new_episodes: int
+    repeated_new_episodes: int
+    stock_opening_new_episodes: int
     last_training_utc: str | None
     days_since_training: float | None
     training_job_active: bool
@@ -104,14 +138,27 @@ def gpu_memory(run: Callable[..., object] = subprocess.run, find: Callable[[], s
     return free, total
 
 
-def assess(*, episode_times: Iterable[str], last_training_utc: str | None, job_active: bool, last_chat_utc: str | None,
+def assess(*, episodes: Iterable[EpisodeFacts], last_training_utc: str | None, job_active: bool, last_chat_utc: str | None,
            journal_admits: bool, gpu: tuple[int | None, int | None], now: datetime | None = None, job_state_known: bool = True) -> Opportunity:
     """The pure decision over what was read."""
 
     now = now or datetime.now(UTC)
-    times = [_parse(value) for value in episode_times]
+    facts = list(episodes)
     trained = _parse(last_training_utc)
-    new = sum(1 for moment in times if moment is None or trained is None or moment > trained)
+    fresh = [fact for fact in facts if (moment := _parse(fact.created_at)) is None or trained is None or moment > trained]
+    short = [fact for fact in fresh if fact.response_chars < MIN_RESPONSE_CHARS]
+    long_enough = [fact for fact in fresh if fact.response_chars >= MIN_RESPONSE_CHARS]
+    seen: set[str] = set()
+    distinct = []
+    for fact in sorted(long_enough, key=lambda item: item.created_at):  # the EARLIEST of each input stays (input order does not matter)
+        if fact.input_key in seen:
+            continue
+        seen.add(fact.input_key)
+        distinct.append(fact)
+    openings = Counter(fact.opening_key for fact in distinct)
+    stock = [fact for fact in distinct if openings[fact.opening_key] >= STOCK_OPENING_COUNT]
+    usable = len(distinct) - len(stock)
+    new = len(fresh)
     chat = _parse(last_chat_utc)
     idle = None if chat is None else max(0.0, (now - chat).total_seconds() / 60.0)
     blockers = []
@@ -123,11 +170,12 @@ def assess(*, episode_times: Iterable[str], last_training_utc: str | None, job_a
         blockers.append("JOURNAL_SOFT_BAND")
     if idle is not None and idle < MIN_IDLE_MINUTES:
         blockers.append("CHAT_ACTIVE")
-    if new < MIN_NEW_EPISODES:
+    if usable < MIN_NEW_EPISODES:
         blockers.append("FEW_NEW_EPISODES")
     free, total = gpu
     return Opportunity(
-        ready=not blockers, blockers=tuple(blockers), unarchived_episodes=len(times), new_episodes=new,
+        ready=not blockers, blockers=tuple(blockers), unarchived_episodes=len(facts), new_episodes=new, usable_new_episodes=usable,
+        short_new_episodes=len(short), repeated_new_episodes=len(long_enough) - len(distinct), stock_opening_new_episodes=len(stock),
         last_training_utc=last_training_utc, days_since_training=None if trained is None else (now - trained).total_seconds() / 86400.0,
         training_job_active=job_active, job_state_known=job_state_known, idle_minutes=idle, journal_admits=journal_admits, gpu_free_mib=free, gpu_total_mib=total,
         gpu_enough=None if free is None else free >= GPU_NEEDED_MIB, checked_at=now.isoformat(timespec="seconds"),
@@ -144,7 +192,10 @@ def describe(opportunity: Opportunity) -> list[str]:
     return [
         f"training opportunity: {'READY' if opportunity.ready else 'not now'}"
         + ("" if opportunity.ready else f"  ({', '.join(opportunity.blockers)})"),
-        f"  new episodes since the last training: {opportunity.new_episodes} (need {MIN_NEW_EPISODES}); unarchived in total {opportunity.unarchived_episodes}",
+        f"  new episodes since the last training: {opportunity.new_episodes}; usable {opportunity.usable_new_episodes} (need {MIN_NEW_EPISODES}) "
+        f"after leaving out {opportunity.short_new_episodes} short replies, {opportunity.repeated_new_episodes} repeated inputs and "
+        f"{opportunity.stock_opening_new_episodes} with a stock opening; unarchived in total {opportunity.unarchived_episodes}",
+        "  (a rough guide: whether the episodes are worth learning from is yours to judge: training_cli candidates / show)",
         f"  last training: {last}; a job is " + ("UNKNOWN (the job store could not be read)" if not opportunity.job_state_known
                                               else "active" if opportunity.training_job_active else "not active"),
         f"  chat: {idle} (need {MIN_IDLE_MINUTES}); journal below its soft band: {'yes' if opportunity.journal_admits else 'no'}",
@@ -153,4 +204,4 @@ def describe(opportunity: Opportunity) -> list[str]:
     ]
 
 
-__all__ = ["GPU_NEEDED_MIB", "MIN_IDLE_MINUTES", "MIN_NEW_EPISODES", "Opportunity", "assess", "describe", "gpu_memory", "read_job_facts"]
+__all__ = ["GPU_NEEDED_MIB", "MIN_IDLE_MINUTES", "MIN_NEW_EPISODES", "EpisodeFacts", "Opportunity", "facts_from_records", "assess", "describe", "gpu_memory", "read_job_facts"]
