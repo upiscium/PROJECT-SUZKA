@@ -309,3 +309,12 @@ def test_the_real_session_is_built_per_condition(r20_base: Path, monkeypatch: py
     assert f["config_overrides"] == a["config_overrides"]
     assert a["s1_request_rewrite"] is s1_fence.REQUEST_VARIANTS["registered"]
     assert not list(r20_base.iterdir())
+
+
+def test_a_one_line_fence_is_a_closed_fence_with_its_tag():
+    from experiments.r20 import s1_fence
+
+    match = s1_fence._FENCE_BLOCK.search('```json{"a": 1}```')
+    assert match is not None and match.group(1) == "json" and match.group(2) == '{"a": 1}'
+    multi = s1_fence._FENCE_BLOCK.search('```json\n{"a": 1}\n```')
+    assert multi is not None and multi.group(1) == "json" and multi.group(2).strip() == '{"a": 1}'

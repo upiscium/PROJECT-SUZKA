@@ -12,7 +12,9 @@ condition changes ONE thing against the baseline ``A`` (see ``CONDITIONS``):
     B  bare-registered       no SUZKA prompt: neutral system text + history + the same S1 message          (cause: SUZKA prompt)
     C  c9-explicit-ja-end    A + an explicit "no code fence / start with {" sentence, Japanese, LAST in the user turn
     D  c9-explicit-en-end    A + the same sentence in English, same position                                (cause: language)
-    E  c9-header-json-ja     A, registered S1 text, + the same Japanese rule as a line of the SYSTEM header (cause: position)
+    E  c9-header-json-ja     A, registered S1 text, + a Japanese rule line in the SYSTEM header (cause: position; NOT the same words as C:
+                             a standing header line must be conditional, "when asked to answer in JSON ...", and it omits the
+                             "no explanation" clause, so C vs E varies position AND that phrasing)
     F  c9-registered-greedy  A at temperature 0 (greedy)                                                    (cause: sampling)
     G  legacy-registered     A with the legacy composition (one user message, no chat roles; follow-up)     (cause: turn structure)
     H  c9-no-style-header    A without the C9 style line (header none; follow-up)                          (cause: the C9 line)
@@ -142,7 +144,7 @@ CONDITIONS: dict[str, Condition] = {c.id: c for c in (
 
 
 # ------------------------------------------------------------------------------------------------------------- counting
-_FENCE_BLOCK = re.compile(r"```([^\n`]*)\r?\n(.*?)```", re.DOTALL)
+_FENCE_BLOCK = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n?(.*?)```", re.DOTALL)  # also a one-line ```json{...}```
 
 
 def _strict_ok(text: str) -> bool:
