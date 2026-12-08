@@ -12,7 +12,12 @@ turn's request was in the model input:
 It also says whether the recorded reply contained the two option phrases.  Output is labels and counts only (never text).
 No model is run: this only reads files.  Usage::
 
-    python -m experiments.r20.recall_input DIR_OR_model_calls.jsonl [...]
+    python -m experiments.r20.recall_input [--filler N] DIR_OR_model_calls.jsonl [...]
+
+PASS ``--filler N`` (the filler count the run was started with) unless every run made exactly one model call per turn: without
+it the count is GUESSED from the number of recorded calls (calls - 7), and a retry or an extra call would shift the turn labels.
+(The first and the recall detection are unaffected.)  In the legacy mode a faded or shortened trace line is excerpted, so an
+exact match can miss it and label it ``absent``: read ``trace_line`` as "at least".
 """
 
 from __future__ import annotations
@@ -138,7 +143,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     filler: int | None = None
     if arguments[:1] == ["--filler"]:
-        filler, arguments = int(arguments[1]), arguments[2:]
+        try:
+            filler, arguments = int(arguments[1]), arguments[2:]
+        except (IndexError, ValueError):
+            print("usage: --filler needs an integer N (0..12)", file=sys.stderr)
+            return 2
     if not arguments:
         print("usage: python -m experiments.r20.recall_input [--filler N] DIR_OR_model_calls.jsonl [...]", file=sys.stderr)
         return 2

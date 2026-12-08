@@ -17,7 +17,7 @@ Diagnostic options (all observation only, all default off / unchanged):
   generation config (``ModelOverride``); the requested and the effective values are in the results.
   Without it the config's own value is used.
 * ``--script short|long`` (default short = the 7-turn script; ``--turns`` 1..7).  ``long`` is a fixed 16-turn script
-  (``--turns`` 1..16): setup, E (turn 2), identity, nine neutral filler turns, then the probes at turns 13-16 (factual,
+  (``--turns`` 1..16; with ``--filler N`` 1..N+7): setup, E (turn 2), identity, nine neutral filler turns, then the probes at turns 13-16 (factual,
   rephrase, population, recall) with the same observation labels, so the first-turn state block (X9 / X10) is 12 turns
   away from them.  Every mode records per turn ``lyrical_marker_hits`` (occurrences of ``LYRICAL_MARKERS``, a lab list:
   #414 names only 5 of its words) and ``response_chars``; aggregates give their means per label and per condition,
@@ -1511,7 +1511,7 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument("--no-4bit", action="store_true")
     top.add_argument("--max-new-tokens", type=int)
     top.add_argument("--turns", type=int, default=None,
-                     help=f"number of chat turns: 1..{MAX_TURNS} for --script short, 1..{LONG_MAX_TURNS} for long (default: all)")
+                     help=f"number of chat turns: 1..{MAX_TURNS} for --script short, 1..{LONG_MAX_TURNS} for long, 1..FILLER+7 for long with --filler (default: all)")
     top.add_argument("--script", choices=list(SCRIPTS), default="short",
                      help=f"the fixed turn script: short ({MAX_TURNS} turns, default), long ({LONG_MAX_TURNS} turns: probes at turns "
                           "13-16, 12+ turns after the first-turn state block; E at turn 2; with fewer --turns the end probes are cut), "

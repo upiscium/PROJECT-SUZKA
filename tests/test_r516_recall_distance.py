@@ -247,3 +247,11 @@ def test_the_reader_cli_prints_numbers_only(tmp_path: Path, capsys: pytest.Captu
     assert "setup turn in the model input at the recall turn: 2/2" in out
     assert "初期費用" not in out and "比較用の案" not in out
     assert recall_input.main([]) == 2
+
+
+def test_the_reader_refuses_a_bad_filler_argument_with_a_usage_error(capsys):
+    from experiments.r20 import recall_input
+
+    assert recall_input.main(["--filler"]) == 2
+    assert recall_input.main(["--filler", "many", "somewhere"]) == 2
+    assert "usage" in capsys.readouterr().err
