@@ -220,6 +220,11 @@ def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
         problems.extend(_r19_problems(settings))
     if chat_turns and not settings.chat_turns.enabled:
         problems.append("lab chat_turns.enabled is not true")
+    if chat_turns:
+        from suzka.config.schema import is_loopback_host
+
+        if not is_loopback_host(settings.api.host):  # the lab API is for the Human's own browser: loopback only
+            problems.append(f"lab api.host {settings.api.host} is not loopback")
     registry = lab / settings.adapter_registry.path
     if registry.exists():
         for text in _strings(json.loads(registry.read_text(encoding="utf-8"))):

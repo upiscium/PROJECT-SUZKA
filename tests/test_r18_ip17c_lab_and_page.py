@@ -470,6 +470,18 @@ def test_chat_turns_flag_lets_the_lab_api_be_called_from_the_lab_frontend_and_on
     assert "http://127.0.0.1:3101" not in load_settings(lab_plain / "config.yaml").api.cors_origins  # without the flag nothing is added
 
 
+def test_chat_turns_flag_refuses_a_lab_whose_api_host_is_not_loopback(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, err, _lab, _prod = _run(tmp_path, capsys, "--chat-turns", api={"host": "0.0.0.0"})
+    assert code == 1 and "is not loopback" in err
+
+
+def test_chat_turns_flag_does_not_add_an_origin_production_already_lists(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, _err, lab, _prod = _run(tmp_path, capsys, "--chat-turns", api={"cors_origins": ["http://127.0.0.1:3101", "http://localhost:3000"]})
+    assert code == 0
+    origins = load_settings(lab / "config.yaml").api.cors_origins
+    assert origins.count("http://127.0.0.1:3101") == 1 and "http://localhost:3101" in origins and "http://localhost:3000" in origins
+
+
 def test_without_the_chat_turns_flag_the_lab_keeps_production_chat_turns_off(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     code, _out, _err, lab, _ = _run(tmp_path, capsys)
     assert code == 0 and load_settings(lab / "config.yaml").chat_turns.enabled is False
