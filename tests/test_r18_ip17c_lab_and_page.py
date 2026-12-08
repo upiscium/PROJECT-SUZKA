@@ -457,6 +457,19 @@ def test_chat_turns_flag_switches_only_chat_turns_on_in_the_lab_and_never_writes
     assert settings.r18.enabled is False and settings.r19.enabled is False
 
 
+def test_chat_turns_flag_lets_the_lab_api_be_called_from_the_lab_frontend_and_only_there(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, _err, lab, prod = _run(tmp_path, capsys, "--chat-turns")
+    assert code == 0
+    production = load_settings(prod).api.cors_origins
+    lab_origins = load_settings(lab / "config.yaml").api.cors_origins
+    assert lab_origins[: len(production)] == production  # production's own origins stay
+    assert "http://127.0.0.1:3101" in lab_origins and "http://localhost:3101" in lab_origins
+    assert "http://127.0.0.1:3101" not in production  # production's file is only read
+    (tmp_path / "plain").mkdir()
+    code, _out, _err, lab_plain, _prod = _run(tmp_path / "plain", capsys)
+    assert "http://127.0.0.1:3101" not in load_settings(lab_plain / "config.yaml").api.cors_origins  # without the flag nothing is added
+
+
 def test_without_the_chat_turns_flag_the_lab_keeps_production_chat_turns_off(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     code, _out, _err, lab, _ = _run(tmp_path, capsys)
     assert code == 0 and load_settings(lab / "config.yaml").chat_turns.enabled is False
