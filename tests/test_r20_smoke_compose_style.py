@@ -199,6 +199,7 @@ class FakeChat:
 def test_the_presets_are_the_named_allow_list() -> None:
     assert header_variant.PRESET_NAMES == (
         "none", "no-forced-question", "own-view", "both", "merged", "merged-plain", "both-plain", "own-view-plain",
+        "own-view-plain-jsonbare",
     )
     assert header_variant.PRESETS["none"] == ()
     assert header_variant.PRESETS["both"] == (header_variant.NO_FORCED_QUESTION, header_variant.OWN_VIEW)
