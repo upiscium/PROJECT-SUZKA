@@ -622,7 +622,8 @@ class DelegationSettings(StrictBaseModel):
     enabled: StrictBool = False
     path: Path = Path(".suzka/private/delegation/delegation.sqlite3")
     poll_seconds: StrictFloat = Field(default=1.0, ge=0.05, le=60)
-=======
+
+
 class RecallLedgerSettings(StrictBaseModel):
     """#489/#488 first slice: the recall-event ledger and its shadow retention score.
 
