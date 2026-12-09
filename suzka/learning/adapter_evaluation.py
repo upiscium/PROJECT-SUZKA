@@ -622,6 +622,8 @@ def verify_record(path: Path, entry: AdapterEntry, *, suite: Suite, thresholds: 
             or type(data["base_model_revision"]) is not str or not _REVISION.fullmatch(data["base_model_revision"])
             or not data["base_model_id"] or len(data["base_model_id"]) > 200 or not re.fullmatch(r"[A-Za-z0-9._/-]+", data["base_model_id"])):
         raise _refuse("RECORD_INVALID", "a descriptive field holds unexpected content")
+    if data["suite_sha256"] != suite.sha256 and data["adapter_id"] == entry.adapter_id:
+        raise _refuse("RECORD_MISMATCH", "the record was made with another version of the evaluation suite: run `evaluate` again against the current suite")
     if (data["adapter_id"] != entry.adapter_id or entry.provenance_sha256 is None or data["provenance_sha256"] != entry.provenance_sha256
             or data["suite_sha256"] != suite.sha256 or recorded_thresholds != thresholds or data["base_model_id"] != entry.base_model):
         raise _refuse("RECORD_MISMATCH", "the record is for another adapter, provenance, suite, thresholds or base model")

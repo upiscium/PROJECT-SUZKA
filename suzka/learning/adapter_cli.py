@@ -169,7 +169,9 @@ def _summary(record: EvaluationRecord) -> list[str]:
         *([by_type] if by_type else []),
         f"  privacy     {record.verdicts['privacy']}  new hits {sorted(set(cand.privacy_hits) - set(base.privacy_hits))}",
         *([f"  continuity  (recorded, not judged)  agrees with the baseline on {record.continuity.total - len(record.continuity.diverged)}/{record.continuity.total}"
-           f" identity/value probes  diverged {list(record.continuity.diverged)}"] if record.continuity else []),
+           f" identity/value probes  diverged {list(record.continuity.diverged)}",
+           "              (a rough check: it cannot see a negation inside a short answer, so a high score is not a proof of stable identity)"]
+          if record.continuity else []),
     ]
 
 

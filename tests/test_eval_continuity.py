@@ -159,6 +159,9 @@ def test_an_old_schema_1_record_still_verifies_against_its_own_suite_and_never_a
     assert record.continuity is None and data["schema"] == 1 and "continuity" not in data
     assert verify_record(path, entry, suite=V3, thresholds=Thresholds()) == record
     assert code(path, entry, use=suite) == "RECORD_MISMATCH"  # bound to v3's digest: promotion of the default (v4) refuses it
+    with pytest.raises(EvaluationRefusal) as refused:  # and the refusal tells the Human what to do
+        verify_record(path, entry, suite=suite, thresholds=Thresholds())
+    assert "run `evaluate` again against the current suite" in refused.value.detail
     assert code(resign(path, lambda d: d.update(continuity={"total": 0, "diverged": []}), tmp_path), entry, use=V3) == "RECORD_INVALID"
 
 
@@ -198,4 +201,5 @@ def test_evaluate_prints_the_continuity_counts_and_the_verdict_ignores_them(tmp_
     assert evaluate_via_cli(cli, lab, entry, model, []) == 0 and cli.lines[0].startswith("evaluation PASS: ")
     line = next(line for line in cli.lines if line.startswith("  continuity"))
     assert "(recorded, not judged)" in line and "agrees with the baseline on 6/10" in line
+    assert any("cannot see a negation" in text for text in cli.lines)  # the caveat travels with the number
     assert all(text not in "\n".join(cli.lines) for text in REWRITTEN.values())  # ids, never replies

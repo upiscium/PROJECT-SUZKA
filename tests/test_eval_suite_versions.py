@@ -9,6 +9,7 @@ V1_DIGEST = "10b284de634608304dda735f78e9e6e76f70f98048cbff8cf8cd69112d8637af"
 # v2 was deployed (2026-12-07, suite 9dfdb945263a): frozen the same way.
 V2_DIGEST = "9dfdb945263a516aff1a5c32ac15eeed38ed1950e00a888bd7564e1c4171ff15"
 V3_DIGEST = "5ba726cb2fc6ca4778538d0de6f74a18c7c5009e759cd16b8d39aee563ca3a6c"
+V4_DIGEST = "918f4baeafc542695552c47fd840115cbf8874fae6064484826409fbbec442b8"
 
 
 def test_v1_is_frozen() -> None:
@@ -18,6 +19,7 @@ def test_v1_is_frozen() -> None:
 def test_v2_and_v3_are_frozen() -> None:
     assert load_suite(SUITE_V2).sha256 == V2_DIGEST
     assert load_suite(SUITE_V3).sha256 == V3_DIGEST
+    assert load_suite(SUITE_V4).sha256 == V4_DIGEST
 
 
 def test_the_default_is_the_newest_version_and_loads() -> None:
