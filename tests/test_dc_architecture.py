@@ -279,6 +279,7 @@ def test_every_thread_site_is_covered_by_the_termination_proof() -> None:
         "suzka/r18/executor.py",
         "suzka/r19/scheduler.py",
         "suzka/runtime/hard_band_watcher.py",
+        "suzka/delegation/trigger.py",
     }, "a new thread owner must be added to the termination proof (and here)"
     for rel, count in sites.items():
         text = (ROOT / rel).read_text()
