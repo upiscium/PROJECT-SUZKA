@@ -109,6 +109,9 @@ from suzka.runtime.session_participant import (
     SessionTurnOperation,
     SessionTurnParticipant,
 )
+from suzka.runtime.recall_ledger import Domain as RecallDomain
+from suzka.runtime.recall_ledger import RecallItem, RecallLedger
+from suzka.runtime.recall_ledger import SourceKind as RecallSourceKind
 from suzka.runtime.session_state import SessionState
 from suzka.runtime.conversation_trace import (
     ConversationTrace,
@@ -439,6 +442,9 @@ class SuzkaMainLoop:
             enabled=trace_settings.enabled,
         )
         self._trace_defects_logged: set[str] = set()
+        # #489/#488: created lazily on the first recorded turn, and only when recall_ledger.enabled.
+        self._recall_ledger: RecallLedger | None = None
+        self._recall_ledger_failed = False
         # Reasons for which a non-legacy prompt_composition mode already fell back (warn once).
         self._composition_fallbacks_logged: set[str] = set()
         self.working_memory = (
@@ -1537,6 +1543,18 @@ class SuzkaMainLoop:
                 composed_messages = None
                 composition_report = None
                 evidence_numbers = None
+        # #489/#488: what ENTERED the model input, recorded best-effort (OFF by default; never raises).
+        self._record_recall_events(
+            event,
+            current_context,
+            capture_debug=capture_debug,
+            working_memory_view=working_memory_view,
+            attention_payload=attention_payload,
+            composition=composition if composed_messages is not None else None,
+            trace_view=trace_view,
+            composed_messages=composed_messages,
+            composition_report=composition_report,
+        )
         if composed_messages is not None:
             raw_response = self.agent.generate_messages(
                 [{"role": m.role, "content": m.content} for m in composed_messages]
@@ -2176,6 +2194,90 @@ class SuzkaMainLoop:
         self._warn_composition_fallback(composition.mode, reason)
         return None
 
+    def _recall_ledger_or_none(self) -> RecallLedger | None:
+        """The recall ledger when ``recall_ledger.enabled``; None otherwise (nothing is created). Never raises."""
+
+        ledger = self._recall_ledger
+        if ledger is not None or self._recall_ledger_failed:
+            return ledger
+        try:
+            settings = getattr(self.settings, "recall_ledger", None)
+            if settings is None or settings.enabled is not True:
+                return None
+            self._recall_ledger = RecallLedger(settings.path, max_page_count=settings.max_page_count)
+        except Exception as error:  # noqa: BLE001 - an observation must never stop Chat
+            self._recall_ledger_failed = True  # one attempt per process; no retry storm
+            LOGGER.warning("recall ledger unavailable (%s); not recording", type(error).__name__)
+        return self._recall_ledger
+
+    def _record_recall_events(
+        self,
+        event: AgentEvent | None,
+        current_context: ContextFrame,
+        *,
+        capture_debug: bool,
+        working_memory_view: WorkingMemoryView,
+        attention_payload: AttentionPromptPayload | None,
+        composition: PromptCompositionSettings | None,
+        trace_view: _TraceTurnView | None,
+        composed_messages: tuple[ChatMessage, ...] | None,
+        composition_report: CompositionReport | None,
+    ) -> None:
+        """Record which memory items are IN the model input of this turn (ids and ranks, no text).
+
+        Called right before the model call, after the composition (or its fallback) is final, so it sees what the
+        model really gets: history exchanges actually sent (``rendered.shown_episode_ids`` after
+        ``_compose_chat_messages``), Working Memory rows that survived the evidence limit, or the trace lines of the
+        legacy block. A DEBUG_CHAT or an event-less turn is not a real turn and is not recorded.
+        """
+
+        try:
+            if capture_debug or event is None:
+                return
+            ledger = self._recall_ledger_or_none()
+            if ledger is None:
+                return
+            items: list[RecallItem] = []
+            if trace_view is not None:
+                history = composed_messages is not None and composition_report is not None and bool(
+                    composition_report.exchanges_used
+                )
+                kind = RecallSourceKind.HISTORY if history else RecallSourceKind.TRACE_LINE
+                items.extend(
+                    RecallItem(kind, RecallDomain.EPISODIC, episode_id, rank)
+                    for rank, episode_id in enumerate(trace_view.rendered.shown_episode_ids)
+                )
+            row_limit = self._evidence_row_limit(attention_payload, composition)
+            shown = {
+                source_kind: self._episodes_in_working_memory_prompt(
+                    working_memory_view, attention_payload, row_limit, source_kind
+                )
+                for source_kind in (WorkingMemorySourceKind.EPISODIC, WorkingMemorySourceKind.SEMANTIC)
+            }
+            items.extend(
+                RecallItem(
+                    RecallSourceKind.WM_EVIDENCE,
+                    RecallDomain.EPISODIC
+                    if selection.source_kind is WorkingMemorySourceKind.EPISODIC
+                    else RecallDomain.SEMANTIC,
+                    selection.source_id,
+                    rank,
+                )
+                for rank, selection in enumerate(
+                    selection
+                    for selection in working_memory_view.selected
+                    if selection.source_id in shown.get(selection.source_kind, frozenset())
+                )
+            )
+            ledger.record_turn(
+                event_id=event.event_id,
+                context_id=current_context.context_id,
+                event_sequence=event.processing_sequence,
+                items=items,
+            )
+        except Exception as error:  # noqa: BLE001 - never fail or slow a Chat turn over an observation
+            LOGGER.warning("recall ledger hook failed (%s)", type(error).__name__)
+
     def _warn_composition_fallback(self, mode: str, reason: str) -> None:
         if reason not in self._composition_fallbacks_logged:
             self._composition_fallbacks_logged.add(reason)
@@ -2313,6 +2415,7 @@ class SuzkaMainLoop:
         view: WorkingMemoryView,
         payload: AttentionPromptPayload | None,
         row_limit: tuple[int, int] | None = None,
+        source_kind: WorkingMemorySourceKind = WorkingMemorySourceKind.EPISODIC,
     ) -> frozenset[str]:
         """Episodes the prompt already shows through Working Memory (dedupe, D1 §5).
 
@@ -2328,7 +2431,7 @@ class SuzkaMainLoop:
         episodic = [
             selection
             for selection in view.selected
-            if selection.source_kind is WorkingMemorySourceKind.EPISODIC
+            if selection.source_kind is source_kind
         ]
         if payload is None:
             return frozenset(selection.source_id for selection in episodic)
@@ -2384,7 +2487,7 @@ class SuzkaMainLoop:
             for selection in episodic
             if AttentionTarget(
                 AttentionTargetKind.WORKING_MEMORY,
-                working_memory_item_id(WorkingMemorySourceKind.EPISODIC, selection.source_id),
+                working_memory_item_id(source_kind, selection.source_id),
             ).candidate_id
             in included
         )
