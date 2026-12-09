@@ -74,6 +74,9 @@ def test_report_measures_emotion_and_working_memory(tmp_path: Path) -> None:
     result = report.to_jsonable(window, report.measure(window.steps))
     chat = result["groups"]["chat"]
     assert chat["events"] == 2
+    # The first step of the window has no previous transition: no elapsed time
+    # is invented from the baseline; it is counted instead.
+    assert result["window"]["unmeasured_elapsed"] == 1
     emotion = chat["domains"]["emotion"]
     assert emotion["pairs"] == 2 and emotion["changed_pairs"] == 2
     assert abs(emotion["metrics"]["valence"]["max_abs_delta"] - 0.2) < 1e-9
@@ -87,6 +90,27 @@ def test_report_measures_emotion_and_working_memory(tmp_path: Path) -> None:
     assert "not in these snapshots" in report.render_text(result)
     # Read-only: no file was created, changed or removed.
     assert {path: path.read_bytes() for path in wal_dir.rglob("*") if path.is_file()} == before
+
+
+def test_first_step_of_a_continuing_generation_is_measured_from_the_previous_transition(tmp_path: Path) -> None:
+    wal_dir = build_wal(tmp_path)
+    wal = StateWAL(wal_dir)
+    last = snapshot(4, 0.25, 0.3, 0.85)
+    wal.begin_generation(last, 4, reason=RecoveryReason.ROLLOVER)
+    wal.append_transition(
+        event_id=uuid4(),
+        event_type="chat",
+        event_source="test",
+        processing_sequence=5,
+        prior_snapshot=last,
+        candidate_snapshot=snapshot(5, 0.3, 0.3, 0.7),
+    )
+    window = report.read_window(wal_dir)
+    assert window.generations == 2 and window.discontinuities == 0 and len(window.steps) == 4
+    # Only the very first step of the window is unmeasured; the first step of
+    # the second generation is measured from the previous generation's last
+    # transition, not from the new baseline's created_at.
+    assert [step.elapsed_seconds is None for step in window.steps] == [True, False, False, False]
 
 
 def test_output_carries_no_ids_or_text(tmp_path: Path) -> None:
@@ -120,7 +144,9 @@ def test_diff_features_counts_changes_and_entities() -> None:
     assert still.changed_pairs == 0 and still.metrics["m"].nonzero == 0
 
 
-def test_value_belief_attention_appraisal_extractors_use_duck_typing() -> None:
+def test_attention_and_appraisal_duck_typed_extractors() -> None:
+    # Duck-typed on purpose for the attention/appraisal DIFF arithmetic only;
+    # the field names themselves are pinned against real classes below.
     def value(strength: float, revision: int) -> SimpleNamespace:
         return SimpleNamespace(
             value_state=SimpleNamespace(
@@ -143,9 +169,6 @@ def test_value_belief_attention_appraisal_extractors_use_duck_typing() -> None:
         )
 
     before, after = value(0.8, 1), value(0.81, 2)
-    stats = report.DomainStats()
-    report.diff_features(report.EXTRACTORS["value"](before), report.EXTRACTORS["value"](after), stats)
-    assert abs(stats.metrics["strength"].maximum - 0.01) < 1e-12 and stats.metrics["revision"].maximum == 1
     att = report.DomainStats()
     report.diff_features(report.EXTRACTORS["attention"](before), report.EXTRACTORS["attention"](after), att)
     assert abs(att.metrics["habituation"].maximum - 0.05) < 1e-12
@@ -155,3 +178,187 @@ def test_value_belief_attention_appraisal_extractors_use_duck_typing() -> None:
     # A snapshot without the section is "absent", never an error or zero.
     assert report.EXTRACTORS["belief"](before) is None
     assert report.EXTRACTORS["conversation_trace"](before) is None
+
+
+# --- Extractors against the real snapshot classes -------------------------
+# A full AgentStateSnapshotV11 needs a whole AgentStateStore capture, which is
+# impractical here, so each section is built from the REAL class (the same
+# builders the AgentState codec uses) and carried by a plain namespace.  The
+# extractor only reads attributes, so a field rename in any section class makes
+# these tests fail instead of only raising the ``errors`` counter.
+
+
+def _measure_errors(before: object, after: object, domain: str) -> report.DomainStats:
+    groups = report.measure([report.Step("chat", 1.0, before, after)])
+    stats = groups["chat"]["domains"][domain]
+    assert stats.errors == 0, f"{domain} extractor raised on a real snapshot"
+    return stats
+
+
+def _value_sections():
+    from test_agent_state import NOW, value_seed
+    from suzka.identity.value_system import (
+        IdentityOrigin,
+        OriginActor,
+        OriginInputKind,
+        ValueAdmissionStatus,
+        ValueMutationEvidence,
+        ValueMutationReason,
+        ValueSelfAdmission,
+        ValueSystem,
+    )
+    from suzka.runtime.agent_state import _value_state_snapshot_v7
+
+    seed = value_seed()
+    system = ValueSystem.from_seed_declarations((seed,))
+    before = _value_state_snapshot_v7(system)
+    origin = IdentityOrigin(
+        OriginActor.SELF,
+        OriginInputKind.INTERNAL_STATE,
+        ValueAdmissionStatus.SELF_ENDORSED,
+        event_id="e0",
+        event_sequence=0,
+    )
+    system.apply_update(
+        ValueSelfAdmission(
+            target_value_id=seed.value_id,
+            subject_origin=origin,
+            evidence_refs=("value-evidence-0",),
+            requested_delta=-1.0,
+            confidence=1.0,
+            reason=ValueMutationReason.ADMITTED_UPDATE,
+        ),
+        ValueMutationEvidence(event_id="e0", event_sequence=0, recorded_at=NOW),
+    )
+    return before, _value_state_snapshot_v7(system)
+
+
+def test_value_extractor_on_real_value_snapshots() -> None:
+    before, after = _value_sections()
+    stats = _measure_errors(
+        SimpleNamespace(value_state=before), SimpleNamespace(value_state=after), "value"
+    )
+    assert stats.pairs == 1 and stats.changed_pairs == 1
+    assert set(stats.metrics) == {"strength", "confidence", "revision", "frozen"}
+    assert stats.metrics["strength"].maximum > 0.0
+    assert stats.metrics["revision"].maximum == 1.0
+
+
+def test_belief_extractor_on_real_belief_snapshots() -> None:
+    from test_agent_state import belief_system_with_compacted_history, belief_system_with_proposal
+    from suzka.runtime.agent_state import _belief_state_snapshot
+
+    before = _belief_state_snapshot(belief_system_with_proposal().snapshot())
+    after = _belief_state_snapshot(belief_system_with_compacted_history().snapshot())
+    features = report.EXTRACTORS["belief"](SimpleNamespace(belief_state=after))
+    assert features is not None and len(features) == 1
+    (metrics,) = features.values()
+    assert set(metrics) == {"confidence", "revision", "lifecycle"}
+    assert metrics["lifecycle"] == 1.0  # adopted, not the -1.0 "unknown lifecycle" fallback
+    stats = _measure_errors(
+        SimpleNamespace(belief_state=before), SimpleNamespace(belief_state=after), "belief"
+    )
+    assert stats.pairs == 1 and stats.changed_pairs == 1
+    assert stats.metrics["revision"].maximum > 0.0
+
+
+def test_r13_extractors_on_real_snapshots() -> None:
+    from test_r13_codec import _commitment_snapshot, _goal_snapshot, _motivation_snapshot
+    from suzka.runtime.r13_codec import R13_CODEC_SCHEMA_VERSION, R13GraphSnapshot, R13StateSnapshot
+
+    empty = R13StateSnapshot.empty()
+    full = R13StateSnapshot(
+        schema_version=R13_CODEC_SCHEMA_VERSION,
+        motivation=R13GraphSnapshot.capture(_motivation_snapshot()),
+        goal=R13GraphSnapshot.capture(_goal_snapshot()),
+        commitment=R13GraphSnapshot.capture(_commitment_snapshot()),
+    )
+    before, after = SimpleNamespace(r13_state=empty), SimpleNamespace(r13_state=full)
+    for domain, metrics in (
+        ("motivation", {"strength", "persistence", "satiation", "uncertainty", "revision"}),
+        ("goal", {"revision", "lifecycle"}),
+        ("commitment", {"revision", "lifecycle"}),
+    ):
+        features = report.EXTRACTORS[domain](after)
+        assert features, domain
+        assert all(set(entity) == metrics for entity in features.values()), domain
+        stats = _measure_errors(before, after, domain)
+        assert stats.pairs == 1 and stats.added == len(features) and stats.removed == 0
+
+
+def test_attention_extractor_on_real_continuity() -> None:
+    from datetime import timedelta
+
+    from r14_attention_fixtures import coherent_r13_systems
+    from suzka.attention.adapters import project_goal
+    from suzka.attention.contracts import AttentionEvent
+    from suzka.attention.system import AttentionSystem
+
+    _, goals, _ = coherent_r13_systems(1)
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    system = AttentionSystem()
+    snapshots = []
+    for sequence in (20, 21):
+        event = AttentionEvent(f"attention:test:{sequence}", sequence, base + timedelta(seconds=sequence))
+        system.refresh((project_goal(goals.snapshot().records[0], event=event),), event)
+        snapshots.append(system.snapshot())
+    before, after = (SimpleNamespace(attention_state=s) for s in snapshots)
+    features = report.EXTRACTORS["attention"](after)
+    assert features is not None and len(features) == 2  # "_" plus one candidate
+    candidate = next(metrics for key, metrics in features.items() if key != "_")
+    assert set(candidate) == {"habituation", "inhibition", "focused_event_count", "unattended_event_count"}
+    assert set(features["_"]) == {"revision", "focused"}
+    stats = _measure_errors(before, after, "attention")
+    assert stats.metrics["revision"].maximum == 1.0
+    assert stats.metrics["habituation"].observations == 1
+
+
+def test_appraisal_extractor_on_real_calibration_entries() -> None:
+    from suzka.runtime.agent_state import AppraisalStateSnapshot, CalibrationEntrySnapshot
+
+    key = "model." + "0" * 64
+
+    def appraisal(count: int, mean: float) -> SimpleNamespace:
+        entry = CalibrationEntrySnapshot(model_key=key, count=count, mean=mean, m2=0.0)
+        return SimpleNamespace(
+            appraisal_state=AppraisalStateSnapshot(calibration_entries=(entry,), last_emotion_update_at=None)
+        )
+
+    stats = _measure_errors(appraisal(1, 1.0), appraisal(2, 1.5), "appraisal")
+    assert stats.metrics["count"].maximum == 1.0
+    assert abs(stats.metrics["mean"].maximum - 0.5) < 1e-12
+
+
+def test_conversation_trace_extractor_on_real_trace_state() -> None:
+    from datetime import timedelta
+
+    from suzka.runtime.conversation_trace import (
+        ContextTrace,
+        ConversationTraceState,
+        TraceItem,
+        TraceTurnKind,
+    )
+
+    at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def trace(revision: int, stability: float, recalls: int) -> SimpleNamespace:
+        item = TraceItem(
+            episode_id="ep-1",
+            turn_kind=TraceTurnKind.CHAT,
+            requested_at=at,
+            event_sequence=1,
+            surprise=0.5,
+            surprise_measured=True,
+            stability_hours=stability,
+            last_reinforced_at=at + timedelta(minutes=1),
+            last_reinforced_event_sequence=2,
+            recall_count=recalls,
+        )
+        state = ConversationTraceState(revision=revision, contexts=(ContextTrace("conversation.default", (item,)),))
+        # The WAL stores the canonical JSON value, not the dataclass.
+        return SimpleNamespace(conversation_trace=state.canonical_value())
+
+    stats = _measure_errors(trace(1, 1.0, 0), trace(2, 3.0, 1), "conversation_trace")
+    assert set(stats.metrics) == {"revision", "stability_hours", "recall_count", "double_recall_count"}
+    assert stats.metrics["stability_hours"].maximum == 2.0
+    assert stats.metrics["recall_count"].maximum == 1.0

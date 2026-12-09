@@ -14,7 +14,8 @@ Output is counts and magnitudes only (no ids, no text).  Domains whose state
 is not in the AgentState snapshot (Episodic / Semantic / Experience stores,
 the Journal, adapters) are NOT measured here; see ``docs/timescales.md``.
 Only the retained generations are visible: the WAL rolls over every 32
-transitions and keeps at most three generations, so this is a short window.
+transitions (or at 8 MiB, whichever comes first) and keeps at most three
+generations, so this is a short window.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import argparse
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 from pathlib import Path
 import statistics
@@ -241,7 +243,6 @@ def diff_features(before: Features, after: Features, stats: DomainStats) -> None
     """Accumulate the absolute change between two feature maps into ``stats``."""
 
     stats.pairs += 1
-    changed = False
     added = len(after.keys() - before.keys())
     removed = len(before.keys() - after.keys())
     stats.added += added
@@ -261,7 +262,8 @@ def diff_features(before: Features, after: Features, stats: DomainStats) -> None
 @dataclass(frozen=True)
 class Step:
     event_type: str
-    elapsed_seconds: float
+    # None when the time since the previous event is unknown (see read_window).
+    elapsed_seconds: float | None
     before: object
     after: object
 
@@ -272,6 +274,7 @@ class Window:
     records: int = 0
     skipped_lines: int = 0
     discontinuities: int = 0
+    unmeasured_elapsed: int = 0
     schema_versions: set[int] = field(default_factory=set)
     steps: list[Step] = field(default_factory=list)
 
@@ -295,7 +298,17 @@ def _parse_generation(path: Path, window: Window) -> list[BaselineRecord | Trans
 
 
 def read_window(wal_dir: Path) -> Window:
-    """Read every retained generation, oldest first, into consecutive steps."""
+    """Read every retained generation, oldest first, into consecutive steps.
+
+    A step's elapsed time is measured from the previous transition, including
+    across a contiguous generation boundary.  The first step of the window, and
+    the first step after a discontinuity (a non-contiguous boot-anchor
+    generation), has no previous transition: a baseline's ``created_at`` is
+    when the generation was opened, not when the previous event happened, so
+    using it would understate the gap.  Such steps get ``elapsed_seconds=None``,
+    are excluded from the elapsed statistics and counted in
+    ``unmeasured_elapsed``; their Domain deltas are still measured.
+    """
 
     window = Window()
     directory = Path(wal_dir) / "generations"
@@ -308,6 +321,7 @@ def read_window(wal_dir: Path) -> Window:
             window.skipped_lines += len(records)
     generations.sort(key=lambda records: records[0].created_at)
     previous: object | None = None
+    last_at: datetime | None = None
     for records in generations:
         window.generations += 1
         window.records += len(records)
@@ -320,15 +334,17 @@ def read_window(wal_dir: Path) -> Window:
         ):
             window.discontinuities += 0 if previous is None else 1
             previous = baseline.baseline_snapshot
-        last_at = baseline.created_at
+            last_at = None
         for record in records[1:]:
             if not isinstance(record, TransitionRecord):
                 continue
             window.schema_versions.add(record.candidate_snapshot.schema_version)
+            if last_at is None:
+                window.unmeasured_elapsed += 1
             window.steps.append(
                 Step(
                     record.event_type,
-                    max(0.0, (record.created_at - last_at).total_seconds()),
+                    None if last_at is None else max(0.0, (record.created_at - last_at).total_seconds()),
                     previous,
                     record.candidate_snapshot,
                 )
@@ -352,7 +368,8 @@ def measure(steps: Iterable[Step]) -> dict[str, dict[str, Any]]:
             {"events": 0, "elapsed": [], "domains": defaultdict(DomainStats)},
         )
         group["events"] += 1
-        group["elapsed"].append(step.elapsed_seconds)
+        if step.elapsed_seconds is not None:
+            group["elapsed"].append(step.elapsed_seconds)
         for domain, extract in EXTRACTORS.items():
             stats: DomainStats = group["domains"][domain]
             try:
@@ -374,13 +391,14 @@ def to_jsonable(window: Window, groups: dict[str, dict[str, Any]]) -> dict[str, 
             "steps": len(window.steps),
             "skipped_lines": window.skipped_lines,
             "discontinuities": window.discontinuities,
+            "unmeasured_elapsed": window.unmeasured_elapsed,
             "schema_versions": sorted(window.schema_versions),
         },
         "groups": {
             name: {
                 "events": group["events"],
-                "elapsed_seconds_median": statistics.median(group["elapsed"]),
-                "elapsed_seconds_max": max(group["elapsed"]),
+                "elapsed_seconds_median": statistics.median(group["elapsed"]) if group["elapsed"] else None,
+                "elapsed_seconds_max": max(group["elapsed"]) if group["elapsed"] else None,
                 "domains": {
                     domain: {
                         "pairs": stats.pairs,
@@ -412,14 +430,14 @@ def render_text(report: dict[str, Any]) -> str:
         "timescale report (counts and magnitudes only; absolute change per event)",
         f"window: {window['generations']} generation(s), {window['steps']} event(s), "
         f"schemas {window['schema_versions']}, skipped lines {window['skipped_lines']}, "
-        f"discontinuities {window['discontinuities']}",
+        f"discontinuities {window['discontinuities']}, "
+        f"steps without elapsed time {window['unmeasured_elapsed']}",
     ]
     for name, group in report["groups"].items():
         lines.append("")
-        lines.append(
-            f"[{name}] events={group['events']} "
-            f"elapsed_s median={group['elapsed_seconds_median']:.1f} max={group['elapsed_seconds_max']:.1f}"
-        )
+        median, maximum = group["elapsed_seconds_median"], group["elapsed_seconds_max"]
+        elapsed = "n/a" if median is None else f"median={median:.1f} max={maximum:.1f}"
+        lines.append(f"[{name}] events={group['events']} elapsed_s {elapsed}")
         for domain, stats in group["domains"].items():
             if stats["pairs"] == 0 and not stats["errors"]:
                 lines.append(f"  {domain}: not in these snapshots")

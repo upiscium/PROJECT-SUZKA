@@ -64,7 +64,8 @@ python -m suzka.runtime.timescale_report --wal-dir <state_wal のコピー>
 - **計測できない Domain**(AgentState の外にあり、新しい計装なしには変動を測れない):
   Episodic / Semantic(Chroma)、Experience ストア、Journal、Adapter レジストリ。これらは本 CLI の対象外で、計装も足していない
   (想起の記録は別担当の想起台帳の仕事)。
-- 窓は短い。WAL は 32 transition ごとに世代を切り替え(`runtime/wal_rollover.py:35`)、保持は最大 3 世代なので、見えるのはおよそ最近 64〜96 イベント。
+- 窓は短い。WAL は 32 transition **または** 8 MiB(`DEFAULT_ROLLOVER_BYTES`)のどちらか先に達した時点で世代を切り替え(`runtime/wal_rollover.py:35-36`)、保持は最大 3 世代。したがって「およそ最近 64〜96 イベント」は**上限**で、transition が大きいと実際はもっと短い。保持世代には、連続していない boot-anchor 世代が含まれることがある(その境目は `discontinuities` に数え、直前のスナップショットとの差は取らず、その世代の baseline から測り直す)。
+- イベント間の経過時間(`elapsed_seconds`)は直前の transition の `created_at` からの差。連続する世代の境目をまたぐ最初の 1 ステップも、前の世代の最後の transition から測る。窓の最初のステップと、不連続(boot-anchor)の直後の最初のステップは、直前の transition がなく、baseline の `created_at` は世代を開いた時刻で前のイベントの時刻ではない(使うと間隔を短く見積もる)ので、**経過時間の統計から除外**し、`unmeasured_elapsed`(text 出力では「steps without elapsed time」)に件数を出す。その 1 ステップの Domain の変化量は測る。
   「ターンあたり」は Chat イベントの集計で、アイドルの emotion_tick は別の群になる。世代の境目でスキーマが変わる(V7→V11 など)と、
   その 1 ステップは追加された項目が「added」に数えられる。
 - 合成フィクスチャでのみテスト済み(`tests/test_timescale_report.py`)。実データでの分布は未取得。
