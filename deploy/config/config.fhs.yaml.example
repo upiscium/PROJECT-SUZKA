@@ -124,6 +124,12 @@ chat_turns:
   enabled: false
   path: /var/lib/project-suzka/chat_turns/chat_turns.sqlite3
   retention_days: 30
+recall_ledger:
+  # #489/#488 first slice: recall-event ledger (ids and ranks only) and a shadow retention score.  OFF by default.
+  enabled: false
+  path: /var/lib/project-suzka/recall_ledger/recall_ledger.sqlite3
+  shadow_path: /var/lib/project-suzka/recall_ledger/retention_shadow.sqlite3
+  max_page_count: 65536
 subject_history:
   # IP-10b (#376 H2, Human-approved 2026-11-14): one-way adoption at the next
   # clean startup.  Rows are never deleted; at max_page_count every later

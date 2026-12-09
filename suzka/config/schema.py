@@ -622,6 +622,18 @@ class DelegationSettings(StrictBaseModel):
     enabled: StrictBool = False
     path: Path = Path(".suzka/private/delegation/delegation.sqlite3")
     poll_seconds: StrictFloat = Field(default=1.0, ge=0.05, le=60)
+=======
+class RecallLedgerSettings(StrictBaseModel):
+    """#489/#488 first slice: the recall-event ledger and its shadow retention score.
+
+    OFF by default: nothing is created and no Chat turn changes.  The ledger holds ids, ranks and counters only (never
+    message text).  The shadow file holds reason-coded scores that nothing reads back into retrieval or ranking."""
+
+    enabled: StrictBool = False
+    path: Path = Path(".suzka/private/recall_ledger/recall_ledger.sqlite3")
+    shadow_path: Path = Path(".suzka/private/recall_ledger/retention_shadow.sqlite3")
+    # Hard size cap of each file in SQLite pages (4096 bytes): at the cap writes fail and are logged, never retried.
+    max_page_count: StrictInt = Field(default=65_536, ge=128, le=2_147_483_646)
 
 
 class StateWALSettings(StrictBaseModel):
@@ -805,6 +817,7 @@ class Settings(StrictBaseModel):
     state_wal: StateWALSettings = Field(default_factory=StateWALSettings)
     chat_log: ChatLogSettings = Field(default_factory=ChatLogSettings)
     chat_turns: ChatTurnSettings = Field(default_factory=ChatTurnSettings)
+    recall_ledger: RecallLedgerSettings = Field(default_factory=RecallLedgerSettings)
     conversation_trace: ConversationTraceSettings = Field(
         default_factory=ConversationTraceSettings
     )

@@ -86,6 +86,8 @@ _PATH_KEYS = (
     ("state_wal", "directory"),
     ("chat_log", "path"),
     ("chat_turns", "path"),
+    ("recall_ledger", "path"),
+    ("recall_ledger", "shadow_path"),
     ("subject_history", "path"),
     ("r18", "target_path"),
     ("delegation", "path"),
