@@ -1017,6 +1017,9 @@ def test_every_thread_creating_site_has_a_threads_alive_owner() -> None:
         "suzka/learning/training_opportunity.py": 1,
         # DC-6: the HARD-band watcher (found in app.state by threads_alive()).
         "suzka/runtime/hard_band_watcher.py": 1,
+        # Delegation S1 (#430): the one-shot Trigger thread (app.state.delegation_trigger, threads_alive()); only with
+        # delegation.enabled, and it never calls the model or the Runtime.
+        "suzka/delegation/trigger.py": 1,
     }, (
         "a new thread site needs an owner with threads_alive() that lives in "
         "app.state (the termination proof finds owners by that method)"

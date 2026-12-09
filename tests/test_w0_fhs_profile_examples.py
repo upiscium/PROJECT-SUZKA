@@ -47,6 +47,7 @@ PATH_FIELDS = (
     ("recall_ledger", "path"),
     ("recall_ledger", "shadow_path"),
     ("r18", "target_path"),
+    ("delegation", "path"),
 )
 
 

@@ -90,6 +90,7 @@ _PATH_KEYS = (
     ("recall_ledger", "shadow_path"),
     ("subject_history", "path"),
     ("r18", "target_path"),
+    ("delegation", "path"),
 )
 
 

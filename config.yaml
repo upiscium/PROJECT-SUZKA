@@ -173,6 +173,13 @@ r18:
 r19:
   enabled: false
 
+# #430 Delegation S1: a Human-registered one-shot Trigger that writes a notification row
+# (read with `python -m suzka.delegation.cli`).  Never calls the model.  Off: no thread, no file.
+delegation:
+  enabled: false
+  path: .suzka/private/delegation/delegation.sqlite3
+  poll_seconds: 1.0
+
 # IP-11 (#379): the subject's own Goal proposal from an INTEREST Motivation.
 # Inert until the one-time operator activation (POST /api/r16/self-goal/activate).
 self_goal:

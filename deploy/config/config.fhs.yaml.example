@@ -145,6 +145,11 @@ r18:
   target_path: /var/lib/project-suzka/r18/target.sqlite3
 r19:
   enabled: false
+delegation:
+  # #430 S1: Human-registered one-shot Trigger -> notification row.  OFF: no thread, no file.
+  enabled: false
+  path: /var/lib/project-suzka/delegation/delegation.sqlite3
+  poll_seconds: 1.0
 # IP-11 (#379): the subject's own Goal proposal from an INTEREST Motivation.
 # Inert until the one-time operator activation (POST /api/r16/self-goal/activate).
 self_goal:
