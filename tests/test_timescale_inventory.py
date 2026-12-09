@@ -6,9 +6,10 @@ date: update docs/timescales.md together with the constant or the caller.
 
 from __future__ import annotations
 
+import ast
 import inspect
 from pathlib import Path
-import re
+import textwrap
 from types import SimpleNamespace
 
 from suzka.attention import policy as attention_policy
@@ -51,6 +52,14 @@ def test_emotion_rates() -> None:
 
 
 def test_repo_config_values() -> None:
+    """Pin the repository's config.yaml values that docs/timescales.md cites.
+
+    This test intentionally FAILS when those config.yaml values are tuned
+    (decay_rate, capacities, top-k, retention, seed rates, ...).  That is the
+    point: update the doc's table together with the config, then update the
+    expected numbers here.
+    """
+
     settings = load_settings(ROOT / "config.yaml")
     assert settings.emotion.decay_rate == 0.05  # the EMA rate of optimal_loss, not a recovery
     assert settings.working_memory.item_capacity == 32
@@ -85,9 +94,16 @@ def test_motivation_constants() -> None:
     assert R13_MAX_REVISION_HISTORY == 8
     # The per-evidence gain cap (min(0.35, ...)) and the persistence-gain cap
     # (min(0.2, ...)) are inline literals in apply_evidence.
-    source = inspect.getsource(motivation_module.MotivationSystem.apply_evidence)
-    assert "min(0.35, max(0.0, gain))" in source
-    assert "min(0.2, gain * evidence.persistence)" in source
+    # Checked on the AST so that reformatting or renaming locals does not matter.
+    source = textwrap.dedent(inspect.getsource(motivation_module.MotivationSystem.apply_evidence))
+    min_caps = {
+        arg.value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "min"
+        for arg in node.args
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, float)
+    }
+    assert {0.35, 0.2} <= min_caps
 
 
 def test_attention_constants() -> None:
@@ -135,8 +151,17 @@ def test_slow_layer_limits() -> None:
     assert r15_common.MAX_EPISODES == 64
     assert r15_common.MAX_REVISIONS == 64
     # MVI narrative: at most two revisions (S1 then S2), enforced in continuity_state.
-    continuity = (SUZKA / "r15" / "continuity_state.py").read_text()
-    assert "root.revision not in (1, 2)" in continuity
+    continuity = ast.parse((SUZKA / "r15" / "continuity_state.py").read_text())
+    allowed = [
+        tuple(element.value for element in node.comparators[0].elts if isinstance(element, ast.Constant))
+        for node in ast.walk(continuity)
+        if isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.NotIn)
+        and ast.unparse(node.left).endswith(".revision")
+        and isinstance(node.comparators[0], ast.Tuple)
+    ]
+    assert (1, 2) in allowed
 
 
 def test_conversation_trace_defaults() -> None:
@@ -161,46 +186,105 @@ def test_retention_and_learning_gates() -> None:
     assert _is_high_emotion(SimpleNamespace(emotion_arousal=0.0, emotion_valence=-0.61))
 
 
-def _callers(pattern: str, *, outside: str) -> list[str]:
-    regex = re.compile(pattern)
+def _assigned_aliases(tree: ast.AST, keyword: str) -> set[str]:
+    """Local names bound to an expression that mentions ``keyword`` (``b = loop.belief_system``)."""
+
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            if keyword in ast.unparse(node.value).lower():
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                aliases.update(target.id for target in targets if isinstance(target, ast.Name))
+    return aliases
+
+
+def _calls(any_receiver: set[str], *, outside: str, keyword: str = "", keyword_names: set[str] = frozenset()) -> list[str]:  # type: ignore[assignment]
+    """Find ``<receiver>.<method>(...)`` calls in suzka/ outside the owning package.
+
+    Method names in ``any_receiver`` match on ANY receiver, so aliasing cannot
+    hide them.  Names in ``keyword_names`` are too generic for that (``adopt``,
+    ``update``), so they match only when the receiver expression, or a local
+    name assigned from an expression, mentions ``keyword``.  AST based: comments,
+    strings and formatting never matter.  Dynamic calls (getattr) are not seen.
+    """
+
     found = []
     for path in sorted(SUZKA.rglob("*.py")):
         relative = path.relative_to(SUZKA).as_posix()
         if relative.startswith(outside + "/"):
             continue
-        for number, line in enumerate(path.read_text().splitlines(), start=1):
-            if regex.search(line) and not line.lstrip().startswith("#"):
-                found.append(f"{relative}:{number}")
+        tree = ast.parse(path.read_text())
+        aliases = _assigned_aliases(tree, keyword) if keyword else set()
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            method, receiver = node.func.attr, node.func.value
+            root = receiver
+            while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
+                root = root.value if not isinstance(root, ast.Call) else root.func
+            related = keyword in ast.unparse(receiver).lower() or (isinstance(root, ast.Name) and root.id in aliases)
+            if method in any_receiver or (method in keyword_names and keyword and related):
+                found.append(f"{relative}:{node.lineno}")
+    return found
+
+
+def _constructions(name: str, *, outside: str) -> list[str]:
+    found = []
+    for path in sorted(SUZKA.rglob("*.py")):
+        relative = path.relative_to(SUZKA).as_posix()
+        if relative.startswith(outside + "/"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == name:
+                found.append(f"{relative}:{node.lineno}")
     return found
 
 
 def test_no_production_caller_of_value_update_path() -> None:
     # docs/timescales.md: the Value update-rate cap has no production caller.
     # A caller appearing here means the Value row of the table must change.
-    assert _callers(r"value_system\w*\.(apply_updates|apply_update|admit_self_value|admit_value|admit|update)\(", outside="identity") == []
-    assert _callers(r"\bValueSelfAdmission\(", outside="identity") == []
+    assert (
+        _calls(
+            {"apply_updates", "apply_update", "admit_self_value", "admit_value"},
+            keyword="value_system",
+            keyword_names={"admit", "update"},
+            outside="identity",
+        )
+        == []
+    )
+    assert _constructions("ValueSelfAdmission", outside="identity") == []
 
 
 def test_no_production_caller_of_belief_mutation() -> None:
-    names = "create_proposal|propose|adopt|correct|supersede|retract|expire"
-    assert _callers(rf"belief\w*\.({names})\(", outside="belief") == []
+    assert (
+        _calls(
+            {"create_proposal"},
+            keyword="belief",
+            keyword_names={"propose", "adopt", "correct", "supersede", "retract", "expire"},
+            outside="belief",
+        )
+        == []
+    )
 
 
 def test_motivation_time_decay_has_no_production_caller() -> None:
-    assert _callers(r"motivation\w*\.(decay|satiate|review|retire)\(", outside="motivation") == []
+    assert (
+        _calls(set(), keyword="motivation", keyword_names={"decay", "satiate", "review", "retire"}, outside="motivation")
+        == []
+    )
     # apply_evidence (create / reinforce) is called only from the R16 source owner.
-    callers = _callers(r"\.apply_evidence\(", outside="motivation")
+    callers = _calls({"apply_evidence"}, outside="motivation")
     assert [entry.split(":")[0] for entry in callers] == ["r16/source_owner.py"]
 
 
 def test_working_memory_advance_is_called_once_per_chat_in_main_loop() -> None:
-    assert _callers(r"working_memory\.advance\(", outside="none") == [
-        f"runtime/main_loop.py:{_line('working_memory.advance()')}"
+    assert _calls(set(), keyword="working_memory", keyword_names={"advance"}, outside="none") == [
+        f"runtime/main_loop.py:{_line('working_memory.advance(')}"
     ]
 
 
 def _line(text: str) -> int:
     for number, line in enumerate((SUZKA / "runtime" / "main_loop.py").read_text().splitlines(), start=1):
-        if text in line:
+        if text in line and not line.lstrip().startswith("#"):
             return number
     raise AssertionError(text)
