@@ -88,6 +88,7 @@ _PATH_KEYS = (
     ("chat_turns", "path"),
     ("subject_history", "path"),
     ("r18", "target_path"),
+    ("delegation", "path"),
 )
 
 

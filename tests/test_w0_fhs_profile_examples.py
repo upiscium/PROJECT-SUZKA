@@ -45,6 +45,7 @@ PATH_FIELDS = (
     ("chat_log", "path"),
     ("chat_turns", "path"),
     ("r18", "target_path"),
+    ("delegation", "path"),
 )
 
 

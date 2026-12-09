@@ -613,6 +613,17 @@ class ChatTurnSettings(StrictBaseModel):
     retention_days: StrictInt = Field(default=30, ge=1, le=3650)
 
 
+class DelegationSettings(StrictBaseModel):
+    """Delegation S1 (#430): a Human-registered one-shot Trigger that writes a notification row.
+
+    OFF by default: when false there is no thread and no file.  The ledger is its own private SQLite file; it holds
+    ids, states, times and the Human's own short label, never anything the model said, and firing never calls the model."""
+
+    enabled: StrictBool = False
+    path: Path = Path(".suzka/private/delegation/delegation.sqlite3")
+    poll_seconds: StrictFloat = Field(default=1.0, ge=0.05, le=60)
+
+
 class StateWALSettings(StrictBaseModel):
     directory: Path = Path(".suzka/private/state_wal")
 
@@ -806,6 +817,7 @@ class Settings(StrictBaseModel):
     self_goal: SelfGoalSettings = Field(default_factory=SelfGoalSettings)
     r18: R18Settings = Field(default_factory=R18Settings)
     r19: R19Settings = Field(default_factory=R19Settings)
+    delegation: DelegationSettings = Field(default_factory=DelegationSettings)
     values: ValueSystemSettings = Field(default_factory=ValueSystemSettings)
 
     @model_validator(mode="after")

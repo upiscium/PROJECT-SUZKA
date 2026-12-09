@@ -98,6 +98,8 @@ from suzka.api.supervisor import (
 from suzka.runtime.degraded_continuation import DcState, DegradedContinuationStatus
 from suzka.runtime.domain_quarantine import DomainQuarantinePolicy
 from suzka.runtime.event_journal import EventJournalAdmissionBand
+from suzka.delegation.ledger import DelegationLedger
+from suzka.delegation.trigger import DelegationTrigger
 from suzka.runtime.hard_band_watcher import HARD_BAND_LOG_NAME, HardBandWatcher
 from suzka.runtime.startup_reconciliation import StartupReconciliationCoordinator
 from suzka.r16.decision_issuer import _DecisionIssuer
@@ -346,6 +348,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             return
         app.state.hard_band_watcher = watcher
+
+    def _start_delegation(app: FastAPI) -> None:
+        # Delegation S1 (#430): off by default (no thread, no file).  The Trigger never touches the model or the
+        # Runtime, so a failure here only means no one-shot notifications; it never blocks the subject.
+        app.state.delegation_trigger = None
+        if not app_settings.delegation.enabled:
+            return
+        try:
+            trigger = DelegationTrigger(
+                DelegationLedger(app_settings.delegation.path), app_settings.delegation.poll_seconds
+            )
+            trigger.start()
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Delegation Trigger could not start; one-shot triggers are off in this cycle", exc_info=True
+            )
+            return
+        app.state.delegation_trigger = trigger
 
     @asynccontextmanager
     async def _subject_cycle(app: FastAPI) -> AsyncIterator[None]:
@@ -1647,9 +1667,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # the HARD band behaves as before.  Stopped FIRST in the teardown: it
         # uses the Runtime and the Journal.
         _start_hard_band_watcher(app)
+        _start_delegation(app)
         try:
             yield
         finally:
+            if getattr(app.state, "delegation_trigger", None) is not None:
+                app.state.delegation_trigger.stop()
             hard_band_watcher = getattr(app.state, "hard_band_watcher", None)
             if hard_band_watcher is not None:
                 hard_band_watcher.stop()
