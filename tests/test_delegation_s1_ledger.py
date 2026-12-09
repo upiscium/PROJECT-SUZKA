@@ -65,6 +65,16 @@ def test_symlink_and_foreign_database_are_refused(tmp_path: Path) -> None:
         DelegationLedger(foreign)
 
 
+def test_an_old_ledger_missing_triggers_is_refused_and_left_alone(tmp_path: Path) -> None:
+    ledger, _ = make(tmp_path)
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("DROP TRIGGER delegations_no_delete")
+    with pytest.raises(ContractRefusal, match="delegations_no_delete.*Move the old file"):
+        DelegationLedger(ledger.path)
+    assert ledger.path.exists()
+    DelegationLedger(make(tmp_path / "other")[0].path)  # a complete ledger still opens
+
+
 def test_register_is_armed_and_idempotent(tmp_path: Path) -> None:
     ledger, _ = make(tmp_path)
     first = register(ledger)
@@ -333,6 +343,36 @@ def test_stop_is_prompt_and_a_repeated_error_is_logged_once(tmp_path: Path, capl
     assert len([r for r in caplog.records if "tick failed" in r.getMessage()]) == 1
 
 
+def test_stop_gives_up_on_a_stuck_tick_and_reports_it_alive(tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    from suzka.delegation import trigger as trigger_module
+
+    monkeypatch.setattr(trigger_module, "_JOIN_GRACE_S", 0.0)
+    ledger = DelegationLedger(tmp_path / "stuck.sqlite3", busy_timeout=0.2)
+    trigger = DelegationTrigger(ledger, 0.01)
+    release = threading.Event()
+    entered = threading.Event()
+
+    def stuck() -> int:
+        entered.set()
+        release.wait(10)
+        return 0
+
+    trigger.tick = stuck  # type: ignore[method-assign]
+    trigger.start()
+    assert entered.wait(5)
+    started = time.monotonic()
+    with caplog.at_level("WARNING"):
+        trigger.stop()
+    assert time.monotonic() - started < 3
+    assert len([r for r in caplog.records if "did not stop in time" in r.getMessage()]) == 1
+    assert trigger.threads_alive() == ("suzka-delegation-trigger",)
+    release.set()
+    deadline = time.monotonic() + 5
+    while trigger.threads_alive() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert trigger.threads_alive() == ()
+
+
 # ---------------------------------------------------------------------------------------------------- the thread
 
 
@@ -443,6 +483,7 @@ def test_cli_refuses_absurd_numbers_without_a_traceback(tmp_path: Path, argv: tu
         except SystemExit as exit_:  # argparse's own refusal of a bad value
             code = int(exit_.code or 0)
     assert code in (1, 2) and "Traceback" not in err.getvalue()
+    assert "e-0" not in err.getvalue()  # the lower bound reads 0.000001, not 1e-06
 
 
 def test_cli_prints_a_locked_database_instead_of_a_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
