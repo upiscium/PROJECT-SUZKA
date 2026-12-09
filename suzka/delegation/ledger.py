@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import os
 from pathlib import Path
 import secrets
@@ -46,6 +46,9 @@ from suzka.delegation.contracts import (
 
 SCHEMA_VERSION: Final = 1
 _FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
+BUSY_TIMEOUT_S: Final = 5.0  # short, so stop() never waits long behind a locked file
+MAX_REGRESSION: Final = timedelta(hours=1)  # a clock further behind than this is a reset, not a small step back
+HIGH_WATER_STEP: Final = timedelta(seconds=30)  # the high-water mark is rewritten at most this often when nothing is due
 
 
 def utc_now() -> datetime:
@@ -96,6 +99,10 @@ def _statements() -> tuple[str, ...]:
         f"(OLD.state = '{old.value}' AND NEW.state IN ({','.join(repr(n.value) for n in sorted(news, key=str))}))"
         for old, news in TRANSITIONS.items() if news
     )
+    pairs = " OR ".join(
+        f"(NEW.from_state = '{old.value}' AND NEW.to_state IN ({','.join(repr(n.value) for n in sorted(news, key=str))}))"
+        for old, news in TRANSITIONS.items() if news
+    )
     return (
         f"""CREATE TABLE delegations (
     delegation_id TEXT PRIMARY KEY NOT NULL CHECK (length(delegation_id) = 36 AND delegation_id GLOB 'dlg-[0-9a-f]*'),
@@ -129,6 +136,26 @@ def _statements() -> tuple[str, ...]:
     acked_utc TEXT
 ) STRICT""",
         "CREATE TABLE clock_seen (id INTEGER PRIMARY KEY CHECK (id = 1), last_seen_utc TEXT NOT NULL) STRICT",
+        """CREATE TRIGGER delegations_born_requested BEFORE INSERT ON delegations
+WHEN NEW.state IS NOT 'REQUESTED' OR NEW.reason IS NOT 'REQUESTED'
+BEGIN SELECT RAISE(ABORT, 'a delegation starts REQUESTED'); END""",
+        f"""CREATE TRIGGER delegation_events_valid BEFORE INSERT ON delegation_events
+WHEN NOT (
+    (NEW.from_state IS NULL AND NEW.to_state = 'REQUESTED' AND NOT EXISTS (SELECT 1 FROM delegation_events WHERE delegation_id = NEW.delegation_id))
+    OR (NEW.from_state IS NOT NULL AND ({pairs})
+        AND NEW.to_state = (SELECT state FROM delegations WHERE delegation_id = NEW.delegation_id)
+        AND NEW.from_state = (SELECT to_state FROM delegation_events WHERE delegation_id = NEW.delegation_id ORDER BY seq DESC LIMIT 1))
+)
+BEGIN SELECT RAISE(ABORT, 'an event must be a legal, in-order move of its delegation'); END""",
+        """CREATE TRIGGER delegations_reason_follows_state BEFORE UPDATE ON delegations
+WHEN NEW.reason IS NOT OLD.reason AND NEW.state IS OLD.state
+BEGIN SELECT RAISE(ABORT, 'a reason changes only with a state move'); END""",
+        """CREATE TRIGGER delegations_claim_before_deadline BEFORE UPDATE OF state ON delegations
+WHEN NEW.state = 'CLAIMED' AND NEW.updated_utc > NEW.expires_at
+BEGIN SELECT RAISE(ABORT, 'a delegation past its deadline cannot be claimed'); END""",
+        """CREATE TRIGGER notifications_only_after_fire BEFORE INSERT ON notifications
+WHEN NOT EXISTS (SELECT 1 FROM delegations WHERE delegation_id = NEW.delegation_id AND state = 'FIRED')
+BEGIN SELECT RAISE(ABORT, 'a notification needs a FIRED delegation'); END""",
         "CREATE TRIGGER delegation_events_no_update BEFORE UPDATE ON delegation_events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END",
         "CREATE TRIGGER delegation_events_no_delete BEFORE DELETE ON delegation_events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END",
         "CREATE TRIGGER delegations_no_delete BEFORE DELETE ON delegations BEGIN SELECT RAISE(ABORT, 'delegations are never deleted'); END",
@@ -155,13 +182,16 @@ BEGIN SELECT RAISE(ABORT, 'a notification can only be acknowledged, once'); END"
 class DelegationLedger:
     """Every method opens, uses and closes its own connection (no shared state between threads or processes)."""
 
-    def __init__(self, path: Path, *, clock: Callable[[], datetime] = utc_now) -> None:
+    def __init__(self, path: Path, *, clock: Callable[[], datetime] = utc_now, busy_timeout: float = BUSY_TIMEOUT_S) -> None:
         self.path = path
         self._clock = clock
+        self._busy_timeout = busy_timeout
         if path.is_symlink():
             raise ContractRefusal("STORE_INVALID", "the ledger must not be a symlink")
+        created = not path.parent.exists()
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(path.parent, 0o700)
+        if created:  # a directory that already existed (cwd, /tmp, ...) is never chmod-ed; only one this call made
+            os.chmod(path.parent, 0o700)
         with self._connect() as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -184,7 +214,7 @@ class DelegationLedger:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=30.0, isolation_level=None)) as connection:
+        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout, isolation_level=None)) as connection:
             connection.execute("PRAGMA foreign_keys = ON")
             for _attempt in range(200):  # WAL needs the file briefly to itself on a first start
                 try:
@@ -300,21 +330,41 @@ class DelegationLedger:
     # -- the Trigger's side -------------------------------------------------------------------------------------
 
     def sweep(self, now: datetime | None = None) -> Sweep:
-        """One due check.  Expires ARMED delegations past their deadline and returns the ones due now.  A clock that
-        went backwards (compared with the latest reading seen) decides nothing."""
+        """One due check.  Expires ARMED delegations past their deadline and returns the ones due now.
+
+        Clock guard: ``clock_seen`` is the latest reading seen.  A reading slightly behind it (at most
+        ``MAX_REGRESSION``) is a regression and decides nothing.  A reading far behind it is taken as a reset (the
+        old mark was wrong, e.g. one far-future reading) and replaces the mark, so a poisoned mark heals itself;
+        ``reset_clock`` does the same by hand.  Nothing can tell a true far-future reading from a real one: such a
+        reading may fire or expire delegations early.
+
+        Nothing is written (no lock, no fsync) while no delegation is armed, or while none is due and the mark is fresh."""
 
         now = (self._now() if now is None else now).astimezone(UTC)
+        with self._connect() as connection:  # cheap read first
+            seen = connection.execute("SELECT last_seen_utc FROM clock_seen WHERE id = 1").fetchone()
+            armed = connection.execute("SELECT fire_at, expires_at FROM delegations WHERE state = 'ARMED'").fetchall()
+        last = None if seen is None else _parse(seen["last_seen_utc"])
+        if not armed:
+            return Sweep((), 0, last is not None and now < last and last - now <= MAX_REGRESSION)
+        if last is not None and last - MAX_REGRESSION <= now < last:
+            return Sweep((), 0, True)  # a small step back: decide nothing, write nothing
+        if last is not None and last <= now < last + HIGH_WATER_STEP and not any(
+            now >= _parse(r["fire_at"]) or now > _parse(r["expires_at"]) for r in armed
+        ):
+            return Sweep((), 0, False)  # nothing due and the mark is fresh enough
         due: list[str] = []
         expired = 0
         with self._write() as connection:
             seen = connection.execute("SELECT last_seen_utc FROM clock_seen WHERE id = 1").fetchone()
             last = None if seen is None else _parse(seen["last_seen_utc"])
-            regressed = last is not None and now < last
+            regressed = last is not None and last - MAX_REGRESSION <= now < last
             if not regressed:
                 connection.execute(
                     "INSERT INTO clock_seen (id, last_seen_utc) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET last_seen_utc = excluded.last_seen_utc",
                     (_fmt(now),),
                 )
+                last = None if last is not None and now < last else last  # a far-behind mark was a reset
             for row in connection.execute("SELECT * FROM delegations WHERE state = 'ARMED' ORDER BY fire_at, delegation_id").fetchall():
                 verdict = judge_due(now, _parse(row["fire_at"]), _parse(row["expires_at"]), last)
                 if verdict is Due.EXPIRE:
@@ -323,13 +373,23 @@ class DelegationLedger:
                     due.append(row["delegation_id"])
         return Sweep(tuple(due), expired, regressed)
 
+    def reset_clock(self) -> None:
+        """Human reset path: forget the clock high-water mark (the next sweep records the current reading)."""
+
+        with self._write() as connection:
+            connection.execute("DELETE FROM clock_seen")
+
     def claim(self, delegation_id: str) -> bool:
         """ARMED -> CLAIMED, a compare-and-set: True for the one caller that got it, False for any other (already
         claimed, cancelled, expired)."""
 
         with self._write() as connection:
+            now = self._now()
+            row = connection.execute("SELECT expires_at FROM delegations WHERE delegation_id = ?", (delegation_id,)).fetchone()
+            if row is not None and now > _parse(row["expires_at"]):
+                return False  # past the deadline: left ARMED, the next sweep expires it
             try:
-                return self._move(connection, delegation_id, Event.CLAIM, Reason.CLAIMED, _fmt(self._now()))
+                return self._move(connection, delegation_id, Event.CLAIM, Reason.CLAIMED, _fmt(now))
             except ContractRefusal as error:
                 if error.code == "ILLEGAL_TRANSITION":
                     return False

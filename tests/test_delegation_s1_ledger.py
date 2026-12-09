@@ -224,6 +224,115 @@ def test_schema_triggers_enforce_the_closed_rules_on_raw_sql(tmp_path: Path) -> 
                 db.execute(sql)
 
 
+def test_raw_sql_cannot_make_out_of_order_or_unborn_moves(tmp_path: Path) -> None:
+    ledger, clock = make(tmp_path)
+    armed = register(ledger, "a")
+    claimed = register(ledger, "c")
+    clock.now = T0
+    assert ledger.claim(claimed.delegation_id) is True
+    a_id, born = armed.delegation_id, "dlg-" + "e" * 32
+    event = "INSERT INTO delegation_events (delegation_id, from_state, to_state, reason, at_utc) VALUES "
+    with sqlite3.connect(ledger.path, isolation_level=None) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        for sql in (
+            f"UPDATE delegations SET state = 'FIRED' WHERE delegation_id = '{a_id}'",  # ARMED -> FIRED
+            f"UPDATE delegations SET state = 'CANCELLED' WHERE delegation_id = '{claimed.delegation_id}'",  # CLAIMED -> CANCELLED
+            f"UPDATE delegations SET reason = 'FIRED' WHERE delegation_id = '{a_id}'",  # a reason without a move
+            event + f"('{a_id}', 'ARMED', 'FIRED', 'FIRED', 'z')",  # out of order
+            event + f"('{a_id}', NULL, 'REQUESTED', 'REQUESTED', 'z')",  # a second birth
+            event + f"('{a_id}', 'REQUESTED', 'ARMED', 'ARMED', 'z')",  # repeats an old move
+            f"INSERT INTO notifications (delegation_id, kind, label, created_utc) VALUES ('{a_id}', 'TRIGGER_FIRED', 'x', 'y')",
+            "INSERT INTO delegations (delegation_id, idempotency_key, kind, requester, action, fire_at, expires_at, label, "
+            f"schema_version, state, reason, created_utc, updated_utc) VALUES ('{born}', 'raw', 'ONE_SHOT', 'HUMAN', 'NOTIFY', 'a', 'b', '', 1, "
+            "'ARMED', 'ARMED', 'c', 'd')",  # born ARMED
+        ):
+            with pytest.raises(sqlite3.DatabaseError):
+                db.execute(sql)
+    assert ledger.get(a_id).state is State.ARMED and ledger.get(claimed.delegation_id).state is State.CLAIMED
+
+
+def test_claim_rechecks_the_deadline_in_code_and_in_sql(tmp_path: Path) -> None:
+    ledger, clock = make(tmp_path)
+    row = register(ledger, window=10)
+    clock.now = T0 + timedelta(minutes=11)  # past expires_at, before any sweep expired it
+    assert ledger.claim(row.delegation_id) is False and ledger.get(row.delegation_id).state is State.ARMED
+    assert ledger.sweep().expired == 1
+    other = register(ledger, "o", minutes=100, window=10)  # deadline T0 + 110 min
+    with sqlite3.connect(ledger.path, isolation_level=None) as db:
+        with pytest.raises(sqlite3.DatabaseError):
+            db.execute(
+                "UPDATE delegations SET state = 'CLAIMED', reason = 'CLAIMED', updated_utc = '2099-01-01T00:00:00.000000Z' "
+                f"WHERE delegation_id = '{other.delegation_id}'"
+            )
+
+
+def test_an_existing_parent_directory_is_never_chmodded(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    DelegationLedger(shared / "d.sqlite3")
+    assert stat.S_IMODE(os.stat(shared).st_mode) == 0o755  # left as it was
+    DelegationLedger(tmp_path / "fresh" / "d.sqlite3")
+    assert stat.S_IMODE(os.stat(tmp_path / "fresh").st_mode) == 0o700  # a directory it created is private
+
+
+def test_a_far_future_reading_does_not_poison_the_clock_and_can_be_reset(tmp_path: Path) -> None:
+    ledger, _ = make(tmp_path)
+    ledger.register(fire_at=T0, expires_at=T0 + timedelta(minutes=10), label="", idempotency_key="first")
+    ledger.sweep(T0 - timedelta(minutes=30))
+    ledger.sweep(T0 + timedelta(days=3650))  # one bogus far-future reading becomes the mark
+    other = register(ledger, "o", minutes=60 * 24 * 365 * 20)  # armed far ahead, so it is not touched by the bogus reading
+    sweep = ledger.sweep(T0 + timedelta(minutes=1))  # real time again: far behind the mark is a reset, not a regression
+    assert sweep.clock_regressed is False
+    sweep = ledger.sweep(T0 + timedelta(minutes=2))
+    assert sweep.clock_regressed is False and ledger.get(other.delegation_id).state is State.ARMED
+    ledger.reset_clock()  # the Human's reset path
+    with sqlite3.connect(ledger.path) as db:
+        assert db.execute("SELECT count(*) FROM clock_seen").fetchone()[0] == 0
+
+
+def test_a_small_step_back_is_still_a_regression_and_writes_nothing(tmp_path: Path) -> None:
+    ledger, _ = make(tmp_path)
+    register(ledger, minutes=600)
+    ledger.sweep(T0)
+    assert ledger.sweep(T0 - timedelta(minutes=5)).clock_regressed is True
+
+
+def test_a_sweep_with_nothing_armed_or_fresh_and_not_due_writes_nothing(tmp_path: Path) -> None:
+    ledger, _ = make(tmp_path)
+    with sqlite3.connect(ledger.path) as watcher:
+        def data_version() -> int:
+            return int(watcher.execute("PRAGMA data_version").fetchone()[0])
+
+        start = data_version()
+        assert ledger.sweep(T0).due == ()  # nothing armed
+        assert data_version() == start
+        register(ledger, minutes=600)
+        mid = data_version()
+        ledger.sweep(T0)  # armed, not due, first reading: records the mark once
+        recorded = data_version()
+        assert recorded != mid
+        for seconds in (1, 2, 3):  # fresh mark, still not due: no write at all
+            assert ledger.sweep(T0 + timedelta(seconds=seconds)).due == ()
+        assert data_version() == recorded
+
+
+def test_stop_is_prompt_and_a_repeated_error_is_logged_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    ledger, _ = make(tmp_path)
+    assert ledger._busy_timeout <= 5.0  # so a locked file cannot hold stop() for long
+    trigger = DelegationTrigger(ledger, 0.01)
+
+    def boom() -> int:
+        raise sqlite3.OperationalError("database is locked")
+
+    trigger.tick = boom  # type: ignore[method-assign]
+    with caplog.at_level("WARNING"):
+        trigger.start()
+        time.sleep(0.3)
+        trigger.stop()
+    assert len([r for r in caplog.records if "tick failed" in r.getMessage()]) == 1
+
+
 # ---------------------------------------------------------------------------------------------------- the thread
 
 
@@ -269,7 +378,10 @@ def run_cli(tmp_path: Path, *argv: str) -> tuple[int, str, str]:
 
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = cli.main(["--db", str(tmp_path / "cli.sqlite3"), *argv])
+        try:
+            code = cli.main(["--db", str(tmp_path / "cli.sqlite3"), *argv])
+        except SystemExit as exit_:  # argparse refusing a bad value or a missing argument
+            code = int(exit_.code or 0)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -310,7 +422,46 @@ def test_cli_register_then_cancel_in_the_future(tmp_path: Path) -> None:
 ])
 def test_cli_takes_structured_time_only(tmp_path: Path, argv: tuple[str, ...]) -> None:
     code, _, err = run_cli(tmp_path, *argv)
-    assert code == 1 and "delegation:" in err
+    assert code in (1, 2) and ("delegation:" in err or "error:" in err)
+
+
+@pytest.mark.parametrize("argv", [
+    ("triggers", "register", "--in-seconds", "nan"), ("triggers", "register", "--in-seconds", "1e20"),
+    ("triggers", "register", "--in-seconds", "10", "--within-minutes", "inf"),
+    ("triggers", "register", "--in-seconds", "10", "--within-minutes", "0"),
+    ("notifications", "ack", "99999999999999999999"), ("notifications", "ack", "0"),
+    ("triggers", "register", "--at", "9999-12-31T23:59:59+00:00", "--within-minutes", "5000000"),
+])
+def test_cli_refuses_absurd_numbers_without_a_traceback(tmp_path: Path, argv: tuple[str, ...]) -> None:
+    import contextlib
+    import io
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            code = cli.main(["--db", str(tmp_path / "cli.sqlite3"), *argv])
+        except SystemExit as exit_:  # argparse's own refusal of a bad value
+            code = int(exit_.code or 0)
+    assert code in (1, 2) and "Traceback" not in err.getvalue()
+
+
+def test_cli_prints_a_locked_database_instead_of_a_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "cli.sqlite3"
+    DelegationLedger(path)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(cli, "BUSY_TIMEOUT_S", 0.1)
+    try:
+        code, _, err = run_cli(tmp_path, "triggers", "register", "--in-seconds", "60")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert code == 1 and err.startswith("delegation:") and "locked" in err and "Traceback" not in err
+
+
+def test_cli_clock_reset(tmp_path: Path) -> None:
+    run_cli(tmp_path, "triggers", "register", "--in-seconds", "60")
+    assert run_cli(tmp_path, "clock", "reset")[0] == 0
 
 
 def test_cli_follows_the_config_flag(tmp_path: Path) -> None:
@@ -322,13 +473,54 @@ def test_cli_follows_the_config_flag(tmp_path: Path) -> None:
 # ------------------------------------------------------------------------ firing never calls the model (inference 0)
 
 
-def test_the_delegation_package_imports_no_model_or_runtime_module() -> None:
-    forbidden = ("suzka.runtime.agent_runtime", "suzka.runtime.chat_turn", "suzka.model", "suzka.chat", "suzka.r19", "suzka.r18", "suzka.agent")
+ALLOWED_SUZKA = ("suzka.delegation", "suzka.runtime.thread_liveness", "suzka.config")  # everything else in suzka is forbidden
+
+
+def imported_modules(path: Path) -> tuple[set[str], list[str]]:
+    """Every module a file may import (absolute and relative, ``from m import x`` as both ``m`` and ``m.x``) and the
+    dynamic-import spellings it uses."""
+
+    package = "suzka.delegation"
+    modules: set[str] = set()
+    dynamic: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parts = package.split(".")[: len(package.split(".")) - (node.level - 1)]
+                base = ".".join([*parts, *([base] if base else [])])
+            modules.add(base)
+            modules.update(f"{base}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Name) and node.id in ("__import__", "importlib"):
+            dynamic.append(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in ("import_module", "__import__"):
+            dynamic.append(node.attr)
+    return modules, dynamic
+
+
+def stray_modules(modules: set[str]) -> set[str]:
+    return {m for m in modules if m.startswith("suzka") and not m.startswith(ALLOWED_SUZKA) and m != "suzka"}
+
+
+def test_the_delegation_package_imports_no_model_runtime_api_or_journal_module() -> None:
     root = Path(__file__).resolve().parents[1] / "suzka" / "delegation"
     for path in root.glob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
-            assert not [n for n in names if n.startswith(forbidden)], (path.name, names)
+        modules, dynamic = imported_modules(path)
+        assert dynamic == [], (path.name, dynamic)
+        assert not stray_modules(modules), (path.name, stray_modules(modules))
+
+
+def test_the_import_guard_catches_the_spellings_it_must(tmp_path: Path) -> None:
+    sample = tmp_path / "x.py"
+    sample.write_text("from suzka.runtime import agent_runtime\nfrom ..r19 import contracts\nfrom . import ledger\nimport importlib\n"
+                      "importlib.import_module('suzka.api')\nfrom suzka.api import server\nimport suzka.journal\n", encoding="utf-8")
+    modules, dynamic = imported_modules(sample)
+    stray = stray_modules(modules)
+    assert {"suzka.runtime.agent_runtime", "suzka.r19.contracts", "suzka.api.server", "suzka.journal"} <= stray
+    assert "suzka.delegation.ledger" in modules and "suzka.delegation.ledger" not in stray
+    assert set(dynamic) == {"importlib", "import_module"}
 
 
 def test_firing_in_the_real_app_makes_zero_model_calls(tmp_path: Path) -> None:

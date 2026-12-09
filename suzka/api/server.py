@@ -1672,7 +1672,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             if getattr(app.state, "delegation_trigger", None) is not None:
-                app.state.delegation_trigger.stop()
+                try:
+                    app.state.delegation_trigger.stop()
+                except Exception:  # a stuck maintenance thread must not break the rest of the teardown
+                    logging.getLogger(__name__).warning("Delegation Trigger did not stop cleanly", exc_info=True)
             hard_band_watcher = getattr(app.state, "hard_band_watcher", None)
             if hard_band_watcher is not None:
                 hard_band_watcher.stop()

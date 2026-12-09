@@ -6,24 +6,34 @@
     python -m suzka.delegation.cli triggers register (--at 2026-12-10T15:00:00+09:00 | --in-seconds N)
                                                      [--within-minutes 60] [--label TEXT] [--key KEY]
     python -m suzka.delegation.cli triggers cancel DELEGATION_ID
+    python -m suzka.delegation.cli clock reset
 
 It opens the ledger file directly (there is no route and no model call).  The file comes from ``--config`` (default
 ``config.yaml``, the ``delegation`` section, which must have ``enabled: true``) or from ``--db`` (a lab file; the flag
 is not checked).  ``list`` never creates the file.  A naive ``--at`` is read as this machine's local time.
+
+Retrying a ``register`` with the same ``--key`` and a relative ``--in-seconds`` is an IDEMPOTENCY_CONFLICT (the time
+moved); to make a retry safe give both ``--key`` and an absolute ``--at``.  ``clock reset`` forgets the ledger's
+clock high-water mark (use it only if the machine's clock was once set far into the future).
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import secrets
+import sqlite3
 import sys
 
 from suzka.delegation.contracts import ContractRefusal
 from suzka.delegation.ledger import DelegationLedger, Notification
 
 DEFAULT_CONFIG = Path("config.yaml")
+MAX_SECONDS = 10 * 366 * 86400.0  # ten years: bounds every duration the Human can type
+MAX_ID = 2**63 - 1
+BUSY_TIMEOUT_S = 5.0  # a locked ledger is reported after this long, not hung on
 
 
 class CliError(Exception):
@@ -42,6 +52,34 @@ def resolve_path(config: Path, db: Path | None) -> Path:
     if not settings.delegation.enabled:
         raise CliError("delegation.enabled is false in that config (use --db for a lab file)")
     return settings.delegation.path
+
+
+def _bounded(text: str, name: str, low: float = 0.0) -> float:
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{name} must be a number") from error
+    if not math.isfinite(value) or not low <= value <= MAX_SECONDS:
+        raise argparse.ArgumentTypeError(f"{name} must be between {low:g} and {MAX_SECONDS:g}")
+    return value
+
+
+def _seconds(text: str) -> float:
+    return _bounded(text, "--in-seconds")
+
+
+def _minutes(text: str) -> float:
+    return _bounded(text, "--within-minutes", low=1e-6)
+
+
+def _row_id(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("id must be an integer") from error
+    if not 1 <= value <= MAX_ID:
+        raise argparse.ArgumentTypeError("id out of range")
+    return value
 
 
 def parse_when(at: str | None, in_seconds: float | None, now: datetime) -> datetime:
@@ -65,10 +103,11 @@ def _fmt_notification(n: Notification) -> str:
 
 def run(args: argparse.Namespace) -> list[str]:
     path = resolve_path(args.config, args.db)
-    writes = (args.group, args.action) in {("notifications", "ack"), ("triggers", "register"), ("triggers", "cancel")}
+    writes = (args.group, args.action) in {
+        ("notifications", "ack"), ("triggers", "register"), ("triggers", "cancel"), ("clock", "reset")}
     if not writes and not path.exists():
         return ["(no ledger yet)"]
-    ledger = DelegationLedger(path)
+    ledger = DelegationLedger(path, busy_timeout=BUSY_TIMEOUT_S)
     if args.group == "notifications":
         if args.action == "list":
             items = ledger.list_notifications(unacked_only=not args.all)
@@ -80,6 +119,9 @@ def run(args: argparse.Namespace) -> list[str]:
             f"{d.delegation_id}  {d.state.value:<9} fire {d.fire_at:%Y-%m-%dT%H:%M:%SZ}  until {d.expires_at:%Y-%m-%dT%H:%M:%SZ}  {d.label}"
             for d in ledger.list_delegations()
         ] or ["(no triggers)"]
+    if args.group == "clock":
+        ledger.reset_clock()
+        return ["clock high-water mark cleared"]
     if args.action == "cancel":
         row = ledger.cancel(args.id)
         return [f"{row.delegation_id} is {row.state.value}"]
@@ -100,16 +142,17 @@ def build_parser() -> argparse.ArgumentParser:
     notes = groups.add_parser("notifications").add_subparsers(dest="action", required=True)
     listing = notes.add_parser("list")
     listing.add_argument("--all", action="store_true", help="include acknowledged notifications")
-    notes.add_parser("ack").add_argument("id", type=int)
+    notes.add_parser("ack").add_argument("id", type=_row_id)
     triggers = groups.add_parser("triggers").add_subparsers(dest="action", required=True)
     triggers.add_parser("list")
     register = triggers.add_parser("register")
     register.add_argument("--at")
-    register.add_argument("--in-seconds", type=float)
-    register.add_argument("--within-minutes", type=float, default=60.0, help="late-fire window; after it the trigger EXPIRES")
+    register.add_argument("--in-seconds", type=_seconds)
+    register.add_argument("--within-minutes", type=_minutes, default=60.0, help="late-fire window; after it the trigger EXPIRES")
     register.add_argument("--label", default="")
     register.add_argument("--key", help="idempotency key (default: random)")
     triggers.add_parser("cancel").add_argument("id")
+    groups.add_parser("clock").add_subparsers(dest="action", required=True).add_parser("reset")
     return parser
 
 
@@ -117,8 +160,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         print("\n".join(run(args)))
-    except (CliError, ContractRefusal) as error:
-        print(f"delegation: {error}", file=sys.stderr)
+    except (CliError, ContractRefusal, ValueError, OverflowError, OSError, sqlite3.Error) as error:
+        print(f"delegation: {type(error).__name__}: {error}" if not isinstance(error, (CliError, ContractRefusal)) else f"delegation: {error}", file=sys.stderr)
         return 1
     return 0
 

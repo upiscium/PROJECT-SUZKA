@@ -34,6 +34,7 @@ class DelegationTrigger:
         self._lock = Lock()
         self._thread: Thread | None = None
         self._thread_ledger = ThreadLedger()
+        self._last_error: str | None = None  # the signature of the last logged tick failure (log once per distinct error)
 
     def start(self) -> None:
         """Recover, then start the thread once; repeated starts do not create threads."""
@@ -87,8 +88,12 @@ class DelegationTrigger:
         while not self._stop_event.wait(self._poll_seconds):
             try:
                 self.tick()
-            except Exception:  # a ledger hiccup must not kill the thread; the next tick retries
-                _LOG.warning("delegation tick failed", exc_info=True)
+                self._last_error = None
+            except Exception as error:  # a ledger hiccup must not kill the thread; the next tick retries
+                signature = f"{type(error).__name__}: {error}"
+                if signature != self._last_error:  # no per-poll log spam while the same error persists
+                    self._last_error = signature
+                    _LOG.warning("delegation tick failed", exc_info=True)
 
 
 __all__ = ["DelegationTrigger"]
