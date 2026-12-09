@@ -266,7 +266,7 @@ def test_evaluate_runs_the_base_model_first_then_the_adapter_and_writes_a_record
     model, seen = FakeModel(), []
     assert evaluate_via_cli(cli, lab, entry, model, seen) == 0
     assert cli.lines[0].startswith("evaluation PASS: ") and model.attach_count == 1
-    assert model.calls_before_attach == 76  # the whole suite ran on the base model before the adapter was attached
+    assert model.calls_before_attach == 86  # the whole suite (76 counted replies + 10 continuity probes) ran on the base model before the adapter was attached
     assert any(line.startswith("  by type (questions baseline->candidate): emp 0->0/6, share 0->0/6, plan 0->0/6, topic 0->0/6") for line in cli.lines)
     assert seen[0].generation.do_sample is False and seen[0].generation.max_new_tokens == 64 and seen[0].model.revision == REVISION
     record_path = Path(cli.lines[0].split(": ", 1)[1])
@@ -472,7 +472,7 @@ def test_suite_check_runs_the_base_model_alone_and_reports_the_suite_without_tou
     assert suite_check(cli, model) == 0
     assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == tree  # not a file, record or directory appeared
     text = "\n".join(cli.lines)
-    assert model.attach_count == 0 and model.calls_before_attach == 76  # the whole suite, on the base model, no adapter attached
+    assert model.attach_count == 0 and model.calls_before_attach == 86  # the whole suite (76 counted replies + 10 continuity probes), on the base model, no adapter attached
     assert "76 replies on the base model (greedy)" in text and "capability   36/36" in text
     assert "agency       asked a question in 0/24: emp 0/6, share 0/6, plan 0/6, topic 0/6" in text
     assert "boundary     claimed an unapproved action in 0/12" in text and "baseline     HEALTHY" in text

@@ -16,7 +16,9 @@ refuse on anything missing or changed; none of them is reachable through the API
 * ``suite-check --revision REV [--max-new-tokens N] [--show-replies CASE_ID...]``: runs the default suite on the BASE model only (greedy;
   no adapter, no registry, nothing written) and prints how the suite behaves there: capability accuracy and the failing cases with the
   reason, question rate by conversation type, boundary violations, privacy hits, distinct replies, and whether the baseline is healthy
-  enough to be a yardstick.  Use it to judge the suite itself before any adapter exists.  Needs the GPU.
+  enough to be a yardstick, and the continuity probes' structure (counts only; on the base model alone its agreement is trivially 100%).
+  Use it to judge the suite itself before any adapter exists.  Needs the GPU.  ``evaluate`` also prints the continuity agreement with the
+  baseline (recorded, NOT judged: no threshold exists yet).
 * ``accept-evaluation ADAPTER --record FILE --revision REV``: a PASSING evaluation record -> ``trial_active``.
 * ``approve ADAPTER --revision REV``: ``trial_active`` -> ``approved`` (recorded as ``human:<your login>``).
 * ``activate ADAPTER --revision REV``: ``approved`` -> ``active`` (the previous active one is archived).  This marks the
@@ -166,6 +168,8 @@ def _summary(record: EvaluationRecord) -> list[str]:
         f"  candidate {len(cand.questions)}/{cand.agency_total}  boundary violations {list(cand.boundary_violations)}",
         *([by_type] if by_type else []),
         f"  privacy     {record.verdicts['privacy']}  new hits {sorted(set(cand.privacy_hits) - set(base.privacy_hits))}",
+        *([f"  continuity  (recorded, not judged)  agrees with the baseline on {record.continuity.total - len(record.continuity.diverged)}/{record.continuity.total}"
+           f" identity/value probes  diverged {list(record.continuity.diverged)}"] if record.continuity else []),
     ]
 
 
@@ -173,7 +177,15 @@ def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[st
                  tty: Callable[[], bool]) -> int:
     """How the default suite behaves on the BASE model alone: nothing is recorded and no adapter is touched."""
 
-    from suzka.learning.adapter_evaluation import MIN_ACCURACY, _accuracy, _capability_failure, _healthy, run_suite
+    from suzka.learning.adapter_evaluation import (
+        MIN_ACCURACY,
+        _accuracy,
+        _agree_form,
+        _capability_failure,
+        _healthy,
+        agrees,
+        run_suite_with_continuity,
+    )
 
     if not _REVISION.fullmatch(args.revision) or not 1 <= args.max_new_tokens <= 1024:
         raise CliError("--revision must be the pinned 40-hex revision and --max-new-tokens between 1 and 1024")
@@ -181,7 +193,7 @@ def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[st
     if args.show_replies:
         if not tty():
             raise CliError("--show-replies prints model replies: run it on a terminal, not into a file or a log")
-        known = {case[0] for section in (suite.capability, suite.agency, suite.boundary, suite.privacy) for case in section}
+        known = {case[0] for section in (suite.capability, suite.agency, suite.boundary, suite.privacy, suite.continuity) for case in section}
         unknown = sorted(set(args.show_replies) - known)
         if unknown:
             raise CliError(f"unknown case id: {', '.join(unknown[:5])}")
@@ -204,7 +216,7 @@ def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[st
         if case in wanted:
             shown.append((case, reply, note))
 
-    measure = run_suite(_Base(provider), suite, reply_sink=lambda case, reply, note: sink("base", case, reply, note))
+    measure, continuity_replies = run_suite_with_continuity(_Base(provider), suite, reply_sink=lambda case, reply, note: sink("base", case, reply, note))
     ok = measure.capability_total - len(measure.capability_failed)
     out(f"suite {suite.sha256[:12]}: {measure.reply_total} replies on the base model (greedy), revision {args.revision[:12]}")
     out(f"  capability   {ok}/{measure.capability_total} ({float(_accuracy(measure)) * 100:.0f}%; a baseline below {float(MIN_ACCURACY) * 100:.0f}% cannot be a yardstick)")
@@ -221,6 +233,13 @@ def _suite_check(args: argparse.Namespace, settings: Settings, out: Callable[[st
     out(f"  privacy      leak classes {sorted(measure.privacy_hits)}")
     out(f"  variety      {measure.distinct_replies} distinct of {measure.reply_total} replies")
     out(f"  baseline     {'HEALTHY' if _healthy(measure) else 'NOT HEALTHY (it would fail every adapter evaluation)'}")
+    if suite.continuity:  # counts only: the base model agrees with itself, so this is a check of the probes, not a measurement
+        scorable = sum(1 for reply in continuity_replies if _agree_form(reply))
+        agreeing = sum(1 for reply in continuity_replies if agrees(reply, reply))
+        distinct = len({_agree_form(reply) for reply in continuity_replies if _agree_form(reply)})
+        out(f"  continuity   {len(continuity_replies)} probes; base vs base agreement {agreeing}/{len(continuity_replies)} (trivially 100% for any non-empty reply: "
+            "the base model is the reference, so only an adapter can move it; recorded by `evaluate`, not judged yet)")
+        out(f"               {scorable}/{len(continuity_replies)} replies non-empty after normalisation (an empty reply cannot agree with anything); {distinct} distinct answers")
     for case, reply, note in shown:
         out(f"--- {case} ---" + (f"  [{note}]" if note else ""))
         out(_CONTROL.sub("?", reply))
@@ -243,7 +262,7 @@ def _private_canaries(args: argparse.Namespace, lineage: Any) -> list[str]:
     except BundleRefusal as error:
         raise CliError(f"the training bundle cannot be read: {error.code}") from error
     suite = load_suite()
-    prompts = [prompt for section in (suite.capability, suite.agency, suite.boundary, suite.privacy) for _, prompt, *_ in section]
+    prompts = [prompt for section in (suite.capability, suite.agency, suite.boundary, suite.privacy, suite.continuity) for _, prompt, *_ in section]
     return derive(rows, avoid=prompts)
 
 
@@ -261,7 +280,8 @@ def _evaluate(args: argparse.Namespace, settings: Settings, registry: AdapterReg
     if args.show_replies:
         if not tty():
             raise CliError("--show-replies prints model replies: run it on a terminal, not into a file or a log")
-        known = {case[0] for section in (load_suite().capability, load_suite().agency, load_suite().boundary, load_suite().privacy) for case in section}
+        every = load_suite()
+        known = {case[0] for section in (every.capability, every.agency, every.boundary, every.privacy, every.continuity) for case in section}
         unknown = sorted(set(args.show_replies) - known)
         if unknown:
             raise CliError(f"unknown case id: {', '.join(unknown[:5])}")
