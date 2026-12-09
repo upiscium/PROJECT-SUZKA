@@ -444,7 +444,10 @@ class SuzkaMainLoop:
         self._trace_defects_logged: set[str] = set()
         # #489/#488: created lazily on the first recorded turn, and only when recall_ledger.enabled.
         self._recall_ledger: RecallLedger | None = None
-        self._recall_ledger_failed = False
+        self._recall_ledger_failures = 0  # consecutive failed constructions (bounded backoff; gives up after 20 failures for this process)
+        self._recall_ledger_retry_turn = 0  # the turn counter at which the next construction attempt is allowed
+        self._recall_ledger_turns = 0
+        self._recall_ledger_last_error: str | None = None
         # Reasons for which a non-legacy prompt_composition mode already fell back (warn once).
         self._composition_fallbacks_logged: set[str] = set()
         self.working_memory = (
@@ -2195,19 +2198,39 @@ class SuzkaMainLoop:
         return None
 
     def _recall_ledger_or_none(self) -> RecallLedger | None:
-        """The recall ledger when ``recall_ledger.enabled``; None otherwise (nothing is created). Never raises."""
+        """The recall ledger when ``recall_ledger.enabled``; None otherwise (nothing is created). Never raises.
+
+        A failed construction (e.g. another process holds the lock) is retried on later turns with a bounded
+        backoff (1, 2, 4 ... capped at 64 turns between attempts, at most 20 attempts), logging once per distinct
+        failure class and once on recovery.
+        """
 
         ledger = self._recall_ledger
-        if ledger is not None or self._recall_ledger_failed:
+        if ledger is not None:
             return ledger
         try:
             settings = getattr(self.settings, "recall_ledger", None)
             if settings is None or settings.enabled is not True:
                 return None
-            self._recall_ledger = RecallLedger(settings.path, max_page_count=settings.max_page_count)
+            self._recall_ledger_turns += 1
+            if self._recall_ledger_failures >= 20 or self._recall_ledger_turns < self._recall_ledger_retry_turn:
+                return None
+            try:
+                self._recall_ledger = RecallLedger(settings.path, max_page_count=settings.max_page_count)
+            except Exception as error:  # noqa: BLE001 - an observation must never stop Chat
+                self._recall_ledger_failures += 1
+                self._recall_ledger_retry_turn = self._recall_ledger_turns + min(2 ** (self._recall_ledger_failures - 1), 64)
+                name = type(error).__name__
+                if name != self._recall_ledger_last_error:
+                    self._recall_ledger_last_error = name
+                    LOGGER.warning("recall ledger unavailable (%s); not recording, will retry", name)
+                return None
+            if self._recall_ledger_last_error is not None:
+                LOGGER.warning("recall ledger recovered; recording resumed")
+                self._recall_ledger_last_error = None
         except Exception as error:  # noqa: BLE001 - an observation must never stop Chat
-            self._recall_ledger_failed = True  # one attempt per process; no retry storm
-            LOGGER.warning("recall ledger unavailable (%s); not recording", type(error).__name__)
+            LOGGER.warning("recall ledger setup failed (%s)", type(error).__name__)
+            return None
         return self._recall_ledger
 
     def _record_recall_events(

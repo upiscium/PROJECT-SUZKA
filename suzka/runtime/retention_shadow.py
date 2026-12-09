@@ -157,6 +157,7 @@ def ledger_check(ledger_path: Path) -> dict[str, int]:
             "SELECT count(*) FROM recall_turns t WHERE t.item_count != "
             "(SELECT count(*) FROM recall_items i WHERE i.turn_seq = t.turn_seq)"
         ).fetchone()[0]
+        truncated = connection.execute("SELECT count(*) FROM recall_turns WHERE offered_count > item_count").fetchone()[0]
         items = connection.execute("SELECT count(*) FROM recall_items").fetchone()[0]
         sequences = [row[0] for row in connection.execute(
             "SELECT event_sequence FROM recall_turns WHERE event_sequence IS NOT NULL ORDER BY turn_seq"
@@ -167,6 +168,7 @@ def ledger_check(ledger_path: Path) -> dict[str, int]:
         "items": items,
         "turn_seq_gaps": (last - first + 1 - turns) if turns else 0,
         "turns_with_item_count_mismatch": mismatched,
+        "turns_truncated": truncated,
         "turns_dropped_before_recorded": dropped,
         "event_sequence_jumps": event_gaps,
     }

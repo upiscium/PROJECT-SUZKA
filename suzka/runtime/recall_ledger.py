@@ -13,6 +13,20 @@ statement that anything was forgotten.
   this one, and ``event_sequence`` (the runtime's own counter) exposes a turn that was never recorded, so "not recorded" is
   distinguishable from "not recalled".
 * ``record_turn`` is best effort: it never raises, uses a short bounded lock wait, and logs only an error class.
+* ``offered_count`` is the number of items the caller offered; ``item_count`` is how many were stored.  Items dropped for an
+  invalid id or rank, a duplicate ``(source_kind, domain, item_id)`` or the 64-item cap make ``offered_count > item_count``,
+  so a truncated turn is detectable.  The uniqueness key includes ``domain``, so a WM_EVIDENCE episodic row and a semantic
+  row that share an id are two rows, not one merged row.
+* Schema version 2 added ``offered_count``.  A file at version 1 (or a non-empty file with version 0) is REFUSED with a
+  clear error rather than guessed at or silently written to: move it aside to start a new ledger.
+
+Known approximations (both are on purpose and neither changes behaviour):
+
+* When the evidence limit's row count disagrees with the Attention payload, ``_episodes_in_working_memory_prompt`` fails
+  closed and reports no Working Memory rows, so that turn UNDER-records WM_EVIDENCE.  Absence of a WM_EVIDENCE row is
+  therefore "not shown or not known to be shown", never proof the row was absent from the prompt.
+* A turn is recorded right BEFORE the model call, keyed by ``event_id``.  If the event is retried (replayed), the first
+  record is kept and the later one is a quiet no-op, even if the retried prompt differs.
 """
 
 from __future__ import annotations
@@ -31,7 +45,7 @@ import threading
 from typing import Final
 
 LOGGER = logging.getLogger(__name__)
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 MAX_ITEMS_PER_TURN: Final = 64
 MAX_RANK: Final = 1023
 BUSY_TIMEOUT_SECONDS: Final = 0.25  # a locked file costs a Chat turn at most this long, once
@@ -72,6 +86,7 @@ def _statements() -> tuple[str, ...]:
     context_id TEXT NOT NULL CHECK ({id_check.format("context_id")}),
     event_sequence INTEGER CHECK (event_sequence IS NULL OR event_sequence >= 0),
     item_count INTEGER NOT NULL CHECK (item_count BETWEEN 0 AND {MAX_ITEMS_PER_TURN}),
+    offered_count INTEGER NOT NULL CHECK (offered_count >= item_count),
     dropped_before INTEGER NOT NULL CHECK (dropped_before >= 0),
     recorded_utc TEXT NOT NULL
 ) STRICT""",
@@ -82,7 +97,7 @@ def _statements() -> tuple[str, ...]:
     domain TEXT NOT NULL CHECK (domain IN ({domains})),
     item_id TEXT NOT NULL CHECK ({id_check.format("item_id")}),
     rank INTEGER NOT NULL CHECK (rank BETWEEN 0 AND {MAX_RANK}),
-    UNIQUE (turn_seq, source_kind, item_id)
+    UNIQUE (turn_seq, source_kind, domain, item_id)
 ) STRICT""",
         "CREATE INDEX recall_items_by_item ON recall_items (item_id)",
         *(
@@ -124,13 +139,24 @@ class RecallLedger:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 connection.execute("BEGIN IMMEDIATE")
-                if connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0:
+                try:
+                    if connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] != 0:
+                        raise RuntimeError(
+                            "recall ledger file is not empty but has no schema version; refusing to use it "
+                            "(move it aside to start a new ledger)"
+                        )
                     for statement in _statements():
                         connection.execute(statement)
                     connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                except BaseException:
+                    connection.rollback()
+                    raise
                 connection.commit()
             elif version != SCHEMA_VERSION:
-                raise RuntimeError("unknown recall ledger schema version")
+                raise RuntimeError(
+                    f"recall ledger schema version {version} is not supported (expected {SCHEMA_VERSION}); "
+                    "refusing to use it (move it aside to start a new ledger)"
+                )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
@@ -162,21 +188,33 @@ class RecallLedger:
         if not (valid_id(event_id) and valid_id(context_id)):
             raise ValueError("invalid ledger id")
         clean: list[RecallItem] = []
-        seen: set[tuple[SourceKind, str]] = set()
+        seen: set[tuple[SourceKind, Domain, str]] = set()
+        offered = len(items)
         for item in items:
-            key = (item.source_kind, item.item_id)
+            key = (item.source_kind, item.domain, item.item_id)
             if valid_id(item.item_id) and 0 <= item.rank <= MAX_RANK and key not in seen and len(clean) < MAX_ITEMS_PER_TURN:
                 seen.add(key)
                 clean.append(item)
         with self._writer() as connection:
             try:
                 cursor = connection.execute(
-                    "INSERT INTO recall_turns (event_id, context_id, event_sequence, item_count, dropped_before, recorded_utc)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    (event_id, context_id, event_sequence, len(clean), self._dropped, datetime.now(UTC).isoformat()),
+                    "INSERT INTO recall_turns"
+                    " (event_id, context_id, event_sequence, item_count, offered_count, dropped_before, recorded_utc)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        event_id,
+                        context_id,
+                        event_sequence,
+                        len(clean),
+                        offered,
+                        self._dropped,
+                        datetime.now(UTC).isoformat(),
+                    ),
                 )
-            except sqlite3.IntegrityError:
-                return None  # a replay of the same event: one turn is one row
+            except sqlite3.IntegrityError as error:
+                if getattr(error, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE" and "event_id" in str(error):
+                    return None  # a replay of the same event: one turn is one row
+                raise  # a CHECK or other constraint failure is a real drop: record_turn counts and logs it
             turn_seq = cursor.lastrowid
             connection.executemany(
                 "INSERT INTO recall_items (turn_seq, source_kind, domain, item_id, rank) VALUES (?, ?, ?, ?, ?)",
