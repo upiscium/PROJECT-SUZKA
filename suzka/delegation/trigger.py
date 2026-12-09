@@ -21,6 +21,7 @@ from suzka.delegation.ledger import DelegationLedger
 from suzka.runtime.thread_liveness import ThreadLedger
 
 _LOG = logging.getLogger(__name__)
+_JOIN_GRACE_S = 3.0  # on top of the ledger busy timeout: the longest stop() waits for the thread
 
 
 class DelegationTrigger:
@@ -61,7 +62,9 @@ class DelegationTrigger:
             self._stop_event.set()
             thread = self._thread
         if thread is not None and thread is not current_thread():
-            thread.join()
+            thread.join(self._ledger._busy_timeout + _JOIN_GRACE_S)
+            if thread.is_alive():  # a tick stuck in the ledger: report once and go on; threads_alive() still lists it
+                _LOG.warning("delegation trigger thread did not stop in time; continuing the teardown")
         with self._lock:
             if self._thread is thread:
                 self._thread = None

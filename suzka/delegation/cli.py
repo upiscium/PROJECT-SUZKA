@@ -60,7 +60,8 @@ def _bounded(text: str, name: str, low: float = 0.0) -> float:
     except ValueError as error:
         raise argparse.ArgumentTypeError(f"{name} must be a number") from error
     if not math.isfinite(value) or not low <= value <= MAX_SECONDS:
-        raise argparse.ArgumentTypeError(f"{name} must be between {low:g} and {MAX_SECONDS:g}")
+        low_text = f"{low:.6f}".rstrip("0").rstrip(".")  # 1e-06 would read badly
+        raise argparse.ArgumentTypeError(f"{name} must be between {low_text} and {MAX_SECONDS:g}")
     return value
 
 

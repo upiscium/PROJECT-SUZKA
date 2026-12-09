@@ -22,6 +22,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import os
+import re
 from pathlib import Path
 import secrets
 import sqlite3
@@ -90,6 +91,15 @@ class Sweep:
     due: tuple[str, ...]  # ARMED delegations that are due and should be claimed now
     expired: int
     clock_regressed: bool
+
+
+_TRIGGER_NAME = re.compile(r"^\s*CREATE TRIGGER (\w+)\b")
+
+
+def _expected_triggers() -> frozenset[str]:
+    """The names of every trigger ``_statements`` creates (the set an opened ledger must carry)."""
+
+    return frozenset(m.group(1) for s in _statements() if (m := _TRIGGER_NAME.match(s)))
 
 
 def _statements() -> tuple[str, ...]:
@@ -203,6 +213,15 @@ class DelegationLedger:
                         connection.execute(statement)
                 elif version != SCHEMA_VERSION:
                     raise ContractRefusal("STORE_INVALID", "unsupported ledger schema")
+                else:
+                    present = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+                    missing = sorted(_expected_triggers() - present)
+                    if missing:
+                        raise ContractRefusal(
+                            "STORE_INVALID",
+                            f"the ledger lacks required safety triggers ({', '.join(missing)}); it is from an older build. "
+                            "Move the old file (and its -wal / -shm) aside and restart; it is never migrated or deleted automatically",
+                        )
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:
