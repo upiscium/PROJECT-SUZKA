@@ -21,7 +21,7 @@ from chat_composition_scenarios import MessagesProvider, PlainProvider, normaliz
 from suzka.runtime import recall_ledger as ledger_module
 from suzka.runtime import retention_shadow as shadow
 from suzka.runtime.recall_ledger import Domain, RecallItem, RecallLedger, SourceKind, open_for_read
-from test_chat_composition_wiring import TURNS, _run, _settings
+from test_chat_composition_wiring import TURNS, _chat, _client, _run, _settings
 from test_conversation_trace_chat import _settings_with
 
 SENTINEL = "ZQXJ-SENTINEL-4471"
@@ -185,6 +185,62 @@ def test_text_in_an_id_field_is_refused() -> None:
     assert not ledger_module.valid_id("hello world, my password is x")
     assert not ledger_module.valid_id("a" * 129)
     assert ledger_module.valid_id("episode-123e4567-e89b-12d3-a456-426614174000")
+
+
+def test_construction_is_retried_after_a_failure_and_recording_resumes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    blocker = tmp_path / "led"
+    blocker.write_text("x")  # a FILE where the directory must be: construction fails
+    settings = _with_ledger(_settings(tmp_path / "s", "chat_roles"), blocker)
+    path = settings.recall_ledger.path
+    assert path.parent == blocker
+    with _client(tmp_path / "s", settings=settings, provider=MessagesProvider()) as client:
+        with caplog.at_level(logging.WARNING):
+            for message in TURNS[:1]:
+                _chat(client, message)
+        assert caplog.text.count("recall ledger unavailable") == 1 and not path.exists()
+        blocker.unlink()  # released, same process
+        with caplog.at_level(logging.WARNING):
+            for message in TURNS:
+                _chat(client, message)
+    assert "recall ledger recovered" in caplog.text
+    turns, _ = _rows(path)
+    assert 1 <= len(turns) < 3 + 1  # recording resumed within the bounded backoff
+
+
+def test_a_replay_is_quiet_but_other_integrity_errors_are_counted(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    ledger = RecallLedger(tmp_path / "l.sqlite3")
+    assert ledger.append_turn(event_id="e1", context_id="c", event_sequence=1, items=[]) == 1
+    assert ledger.record_turn(event_id="e1", context_id="c", event_sequence=1, items=[]) is True  # replay: quiet no-op
+    assert ledger._dropped == 0
+    with caplog.at_level(logging.WARNING):
+        assert ledger.record_turn(event_id="e2", context_id="c", event_sequence=-5, items=[]) is False  # CHECK failure
+    assert ledger._dropped == 1 and "IntegrityError" in caplog.text
+
+
+def test_truncated_turns_are_detectable_and_domains_do_not_merge(tmp_path: Path) -> None:
+    ledger = RecallLedger(tmp_path / "l.sqlite3")
+    items = [RecallItem(SourceKind.WM_EVIDENCE, Domain.EPISODIC, "same", 0), RecallItem(SourceKind.WM_EVIDENCE, Domain.SEMANTIC, "same", 1)]
+    items += [RecallItem(SourceKind.HISTORY, Domain.EPISODIC, "bad id", 0), RecallItem(SourceKind.HISTORY, Domain.EPISODIC, "dup", 1)] * 2
+    assert ledger.append_turn(event_id="e1", context_id="c", event_sequence=1, items=items) == 1
+    big = [RecallItem(SourceKind.HISTORY, Domain.EPISODIC, f"ep-{k}", k) for k in range(70)]
+    assert ledger.append_turn(event_id="e2", context_id="c", event_sequence=2, items=big) == 2
+    with open_for_read(tmp_path / "l.sqlite3") as connection:
+        assert connection.execute("SELECT item_count, offered_count FROM recall_turns ORDER BY turn_seq").fetchall() == [(3, 6), (64, 70)]
+    assert shadow.ledger_check(tmp_path / "l.sqlite3")["turns_truncated"] == 2
+
+
+def test_old_or_unversioned_files_are_refused(tmp_path: Path) -> None:
+    old = tmp_path / "old.sqlite3"
+    with sqlite3.connect(old) as connection:
+        connection.execute("CREATE TABLE recall_turns (x)")
+        connection.execute("PRAGMA user_version = 1")
+    with pytest.raises(RuntimeError, match="schema version 1"):
+        RecallLedger(old)
+    foreign = tmp_path / "foreign.sqlite3"
+    with sqlite3.connect(foreign) as connection:
+        connection.execute("CREATE TABLE other (x)")
+    with pytest.raises(RuntimeError, match="no schema version"):
+        RecallLedger(foreign)
 
 
 # ------------------------------------------------------------------ the store itself
