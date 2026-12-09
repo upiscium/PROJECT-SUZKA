@@ -444,7 +444,7 @@ class SuzkaMainLoop:
         self._trace_defects_logged: set[str] = set()
         # #489/#488: created lazily on the first recorded turn, and only when recall_ledger.enabled.
         self._recall_ledger: RecallLedger | None = None
-        self._recall_ledger_failures = 0  # consecutive failed constructions (bounded backoff, never a permanent off)
+        self._recall_ledger_failures = 0  # consecutive failed constructions (bounded backoff; gives up after 20 failures for this process)
         self._recall_ledger_retry_turn = 0  # the turn counter at which the next construction attempt is allowed
         self._recall_ledger_turns = 0
         self._recall_ledger_last_error: str | None = None

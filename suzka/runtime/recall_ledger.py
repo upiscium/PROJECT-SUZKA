@@ -206,13 +206,13 @@ class RecallLedger:
                         context_id,
                         event_sequence,
                         len(clean),
-                        max(offered, len(clean)),
+                        offered,
                         self._dropped,
                         datetime.now(UTC).isoformat(),
                     ),
                 )
             except sqlite3.IntegrityError as error:
-                if "UNIQUE" in str(error) and "event_id" in str(error):
+                if getattr(error, "sqlite_errorname", "") == "SQLITE_CONSTRAINT_UNIQUE" and "event_id" in str(error):
                     return None  # a replay of the same event: one turn is one row
                 raise  # a CHECK or other constraint failure is a real drop: record_turn counts and logs it
             turn_seq = cursor.lastrowid
