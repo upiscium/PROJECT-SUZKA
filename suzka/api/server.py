@@ -364,7 +364,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if watch.enabled:  # S3: the read-only file Watcher rides the Trigger's tick (no thread of its own)
                 try:
                     trigger.add_tick_hook(FileWatcher(
-                        watch.path, watch.roots,
+                        watch.path, watch.roots, protect=(app_settings.delegation.path,),
                         limits=WatchLimits(watch.per_watch_cap, watch.global_cap, watch.window_seconds, watch.max_hash_bytes),
                     ).tick)
                 except Exception:  # a bad watch config costs the Watcher only, never the one-shot Trigger

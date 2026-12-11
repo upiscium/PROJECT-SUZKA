@@ -87,7 +87,6 @@ class DelegationTrigger:
     def tick(self) -> int:
         """One due check; returns how many delegations fired."""
 
-        self._run_hooks()
         fired = 0
         for delegation_id in self._ledger.sweep().due:
             if not self._ledger.claim(delegation_id):
@@ -101,6 +100,7 @@ class DelegationTrigger:
                     self._ledger.fail(delegation_id, Reason.FIRE_ERROR)
                 except ContractRefusal:
                     pass
+        self._run_hooks()  # after the sweep and fires: slow hashing never delays a due one-shot
         return fired
 
     def _run(self) -> None:

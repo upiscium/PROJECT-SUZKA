@@ -121,7 +121,7 @@ def test_exists_and_not_exists_are_edge_triggered(env) -> None:
     target.unlink()
     clock.advance(6)
     w.tick()
-    assert kinds(w) == ["WATCH_VANISHED"] and w.list_watches()[0].deduped == 1  # true again: an identical consecutive event
+    assert kinds(w) == ["WATCH_VANISHED", "WATCH_VANISHED"]  # true again after having been false: a new event
     w2 = make()
     w2.register(kind="EXISTS", path=str(target), interval_s=5, label="e")
     target.write_text("x")
@@ -160,7 +160,7 @@ def test_vanished_and_reappeared_source(env) -> None:
     assert kinds(w) == ["WATCH_VANISHED", "WATCH_APPEARED"]
 
 
-def test_unreadable_file_is_reported_once_and_recovers_silently(env) -> None:
+def test_unreadable_file_is_reported_once_and_recovery_is_judged_against_the_last_good_state(env) -> None:
     root, clock, _store, make = env
     target = root / "f"
     target.write_text("a")
@@ -174,7 +174,14 @@ def test_unreadable_file_is_reported_once_and_recovers_silently(env) -> None:
     target.write_bytes(b"small")
     clock.advance(6)
     w.tick()
-    assert kinds(w) == ["WATCH_UNREADABLE"]  # readable again: a silent new baseline
+    assert kinds(w) == ["WATCH_UNREADABLE", "WATCH_CHANGED"]  # differs from before it went unreadable
+    target.write_bytes(b"x" * 4096)
+    clock.advance(6)
+    w.tick()
+    target.write_bytes(b"small")  # back to exactly what was seen last: nothing changed
+    clock.advance(6)
+    w.tick()
+    assert kinds(w) == ["WATCH_UNREADABLE", "WATCH_CHANGED", "WATCH_UNREADABLE"]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads anything")
@@ -298,8 +305,8 @@ def test_flood_is_capped_per_watch_and_globally_with_one_summary(env) -> None:
         b.write_text("y" * n)
         clock.advance(6)
         w.tick()
-    labels = [n.label for n in w.list_notifications()]
-    assert len(labels) == 5 and labels.count("a") == 3 and labels.count("b") == 2  # a: per-watch cap; b: the global cap
+    labels = [n.label for n in w.list_notifications()]  # which watch fills first is not specified: assert totals and maxima
+    assert len(labels) == 5 and max(labels.count("a"), labels.count("b")) == 3 and labels.count("a") + labels.count("b") == 5
     clock.advance(600)
     a.write_text("z" * 99)
     w.tick()
@@ -323,8 +330,97 @@ def test_identical_consecutive_events_are_deduplicated(env) -> None:
         target.unlink()
         clock.advance(6)
         w.tick()
-    assert kinds(w) == ["WATCH_APPEARED"]
-    assert w.list_watches()[0].deduped == 2
+    assert kinds(w) == ["WATCH_APPEARED"] * 3  # each appearance after a vanishing is a new transition
+    assert w.list_watches()[0].deduped == 0
+
+
+def test_appear_vanish_cycles_notify_on_each_transition_per_predicate(env) -> None:
+    root, clock, _store, make = env
+    target = root / "f"
+    w_exists, w_gone = make(), make()
+    w_exists.register(kind="EXISTS", path=str(target), interval_s=5, label="e")
+    w_gone.register(kind="NOT_EXISTS", path=str(target), interval_s=5, label="n")
+    for present in (True, False, True, False, True):  # appear, vanish, appear, vanish, appear
+        if present:
+            target.write_text("x")
+        else:
+            target.unlink()
+        clock.advance(6)
+        w_exists.tick()
+        w_gone.tick()
+    notes = [(n.label, n.kind) for n in w_exists.list_notifications()]
+    assert [k for lab, k in notes if lab == "e"] == ["WATCH_APPEARED"] * 3
+    assert [k for lab, k in notes if lab == "n"] == ["WATCH_VANISHED"] * 2  # each time it becomes true again
+
+
+def test_a_repeated_identical_event_is_deduplicated(env) -> None:
+    root, clock, store, make = env
+    target = root / "f"
+    w = make()
+    w.register(kind="EXISTS", path=str(target), interval_s=5, label="d")
+    target.write_text("x")
+    clock.advance(6)
+    w.tick()
+    target.unlink()
+    with sqlite3.connect(store) as db:  # a state the loop alone cannot reach: the last event is the one about to repeat
+        db.execute("UPDATE watches SET last_sig = 'absent'")
+    target.write_text("x")
+    clock.advance(6)
+    w.tick()
+    assert kinds(w) == ["WATCH_APPEARED"] and w.list_watches()[0].deduped == 1
+
+
+def test_the_stores_themselves_cannot_be_watched(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    clock = Clock()
+    store = root / "watch.sqlite3"  # a store inside an allowed root: the worst case
+    ledger = root / "ledger.sqlite3"
+    ledger.write_bytes(b"x")
+    w = FileWatcher(store, [root], clock=clock, protect=(ledger,))
+    (root / "alias").hardlink_to(ledger)
+    for name in ("watch.sqlite3", "watch.sqlite3-wal", "watch.sqlite3-shm", "watch.sqlite3-journal", "ledger.sqlite3",
+                 "ledger.sqlite3-wal", "alias"):
+        with pytest.raises(ContractRefusal) as error:
+            w.register(kind="SHA256_CHANGED", path=str(root / name), interval_s=5, label="")
+        assert error.value.code == "WATCH_INVALID", name
+    ok = root / "other"
+    ok.write_text("a")
+    w.register(kind="SIZE_CHANGED", path=str(ok), interval_s=5, label="fine")
+    # at evaluation time too: a watch whose path later becomes a link to a store reads as unreadable
+    ok.unlink()
+    ok.hardlink_to(ledger)
+    clock.advance(6)
+    w.tick()
+    assert kinds(w) == ["WATCH_UNREADABLE"]
+
+
+def test_a_directory_swapped_for_a_symlink_is_not_followed(env, tmp_path: Path) -> None:
+    root, clock, _store, make = env
+    (root / "d").mkdir()
+    target = root / "d" / "f"
+    target.write_text("a")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "f").write_text(INJECTION)
+    w = make()
+    w.register(kind="SHA256_CHANGED", path=str(target), interval_s=5, label="dir")
+    target.unlink()
+    (root / "d").rmdir()
+    (root / "d").symlink_to(outside)
+    clock.advance(6)
+    w.tick()
+    assert kinds(w) == ["WATCH_UNREADABLE"]
+
+
+def test_the_trigger_runs_hooks_after_the_due_work(tmp_path: Path) -> None:
+    ledger = DelegationLedger(tmp_path / "ledger.sqlite3")
+    trigger = DelegationTrigger(ledger, 0.05)
+    seen: list[int] = []
+    trigger.add_tick_hook(lambda: seen.append(len(ledger.list_notifications())))
+    now = datetime.now(UTC)
+    ledger.register(fire_at=now - timedelta(seconds=1), expires_at=now + timedelta(minutes=5), label="due", idempotency_key="k")
+    assert trigger.tick() == 1 and seen == [1]  # the hook saw the notification already fired
 
 
 def test_restart_keeps_baseline_and_sees_a_change_made_while_down(env) -> None:
@@ -534,12 +630,20 @@ def test_the_watcher_makes_no_write_delete_exec_or_thread_call() -> None:
             assert name not in forbidden, (name, node.lineno)
             if name in {"mkdir", "chmod"}:  # only the watcher's own store directory and files
                 assert owners.get(node) in {"_prepare_directory", "__init__"}, (name, node.lineno)
-            if name == "open":  # no builtin open(); os.open only inside observe, with read-only flags
-                assert isinstance(node.func, ast.Attribute) and owners.get(node) == "observe", node.lineno
+            if name == "open":  # no builtin open(); os.open only in observe and _open_parent, with read-only flags
+                assert isinstance(node.func, ast.Attribute) and owners.get(node) in {"observe", "_open_parent"}, node.lineno
     source = WATCHER.read_text(encoding="utf-8")
     assert "os.replace" not in source and "Path(" not in source  # datetime.replace is fine; no Path-based file API
     for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC"):
         assert flag not in source
+
+
+def test_config_caps_the_hashing_size() -> None:
+    from suzka.config.schema import DelegationWatchSettings
+
+    assert DelegationWatchSettings().max_hash_bytes == 16 * 1024 * 1024
+    with pytest.raises(ValueError):
+        DelegationWatchSettings(max_hash_bytes=65 * 1024 * 1024)
 
 
 def test_when_disabled_nothing_is_created_and_no_thread_exists(tmp_path: Path) -> None:

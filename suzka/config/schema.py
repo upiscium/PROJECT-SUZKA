@@ -638,7 +638,7 @@ class DelegationWatchSettings(StrictBaseModel):
     per_watch_cap: StrictInt = Field(default=5, ge=1, le=1000)
     global_cap: StrictInt = Field(default=20, ge=1, le=10_000)
     window_seconds: StrictInt = Field(default=600, ge=10, le=86_400)
-    max_hash_bytes: StrictInt = Field(default=16 * 1024 * 1024, ge=1024, le=256 * 1024 * 1024)
+    max_hash_bytes: StrictInt = Field(default=16 * 1024 * 1024, ge=1024, le=64 * 1024 * 1024)
 
     @field_validator("roots")
     @classmethod

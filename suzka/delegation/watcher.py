@@ -19,6 +19,10 @@ one of that watch) is DEDUPED and counted; else a per-watch and a global cap per
 is DROPPED and counted, and when the window rolls ONE summary notification carries the dropped count.  The new
 baseline and its notification are written in one transaction, so a crash never notifies one event twice.
 
+The tables have no retention: rows are kept until the Human removes the file (a Human-only path).
+A change that happens while a file is UNREADABLE is reported on recovery if the file then differs from what was seen
+before it became unreadable.
+
 Changes while the process was down are seen as one change after the restart (the baseline is persisted).
 """
 
@@ -136,57 +140,117 @@ def resolve_roots(roots: tuple[Path, ...] | list[Path]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def observe(kind: str, real_path: str, roots: tuple[str, ...], max_hash_bytes: int) -> str:
+def forbidden_paths(*stores: Path) -> tuple[str, ...]:
+    """Files a watch must never target: each store (the Watcher's own, the delegation ledger) and its SQLite sidecars."""
+
+    out: list[str] = []
+    for store in stores:
+        base = os.path.realpath(store)
+        out.extend(f"{base}{suffix}" for suffix in ("", "-wal", "-shm", "-journal"))
+    return tuple(out)
+
+
+def _is_forbidden(real: str, forbidden: tuple[str, ...], info: os.stat_result | None = None) -> bool:
+    if real in forbidden:
+        return True
+    if info is None:
+        return False
+    for path in forbidden:  # the same file under another name (a hard link)
+        try:
+            other = os.stat(path)
+        except OSError:
+            continue
+        if (other.st_dev, other.st_ino) == (info.st_dev, info.st_ino):
+            return True
+    return False
+
+
+def _open_parent(real: str, roots: tuple[str, ...]) -> tuple[int, str] | None:
+    """Walk from the allowed root to the file's directory one component at a time with ``O_NOFOLLOW`` and ``dir_fd``
+    (openat style), so a directory swapped for a symlink after the check cannot redirect the walk.  Returns the open
+    parent directory and the file name (the caller closes the descriptor), None when ``real`` is under no root.
+    A missing directory raises ``FileNotFoundError``; a symlink or a non-directory on the way raises ``OSError``."""
+
+    root = next((r for r in roots if _inside(real, (r,))), None)
+    if root is None or real == root:
+        return None
+    parts = [c for c in real[len(root):].split(os.sep) if c]
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(root, flags)
+    try:
+        for component in parts[:-1]:
+            nxt = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = nxt
+        return descriptor, parts[-1]
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def observe(kind: str, real_path: str, roots: tuple[str, ...], max_hash_bytes: int, forbidden: tuple[str, ...] = ()) -> str:
     """One read-only observation of ``real_path`` as a signature string.  Never raises for a filesystem condition.
 
-    ``real_path`` is re-resolved here, so a symlink swapped in after registration cannot lead outside ``roots``."""
+    The file is reached by walking down from its allowed root with ``O_NOFOLLOW`` at every component, so a symlink
+    swapped in anywhere on the path after registration is UNREADABLE (never followed).  Guaranteed: no component is
+    followed through a symlink.  Not guaranteed: that the root directory itself (Human-configured, resolved at start)
+    is not replaced, and a file replaced by another regular file between the stat and the open is read as that file."""
 
     try:
-        real = os.path.realpath(real_path)
-        if not _inside(real, roots):
+        if real_path in forbidden:
             return UNREADABLE
-        try:
-            info = os.lstat(real)
-        except (FileNotFoundError, NotADirectoryError):
-            return ABSENT
-        if not stat.S_ISREG(info.st_mode):
+        walk = _open_parent(real_path, roots)
+        if walk is None:
             return UNREADABLE
-        if kind in ("EXISTS", "NOT_EXISTS"):
-            return PRESENT
-        if kind == "MTIME_CHANGED":
-            return f"m:{info.st_mtime_ns}"
-        if kind == "SIZE_CHANGED":
-            return f"s:{info.st_size}"
-        if info.st_size > max_hash_bytes:
-            return UNREADABLE
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        parent, name = walk
         try:
-            descriptor = os.open(real, flags)
-        except (FileNotFoundError, NotADirectoryError):
-            return ABSENT
-        try:
-            opened = os.fstat(descriptor)
-            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            try:
+                info = os.lstat(name, dir_fd=parent)
+            except (FileNotFoundError, NotADirectoryError):
+                return ABSENT
+            if not stat.S_ISREG(info.st_mode) or _is_forbidden(real_path, forbidden, info):
                 return UNREADABLE
-            digest = hashlib.sha256()
-            total = 0
-            while True:
-                chunk = os.read(descriptor, _CHUNK)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_hash_bytes:
+            if kind in ("EXISTS", "NOT_EXISTS"):
+                return PRESENT
+            if kind == "MTIME_CHANGED":
+                return f"m:{info.st_mtime_ns}"
+            if kind == "SIZE_CHANGED":
+                return f"s:{info.st_size}"
+            if info.st_size > max_hash_bytes:
+                return UNREADABLE
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+            try:
+                descriptor = os.open(name, flags, dir_fd=parent)
+            except (FileNotFoundError, NotADirectoryError):
+                return ABSENT
+            try:
+                opened = os.fstat(descriptor)
+                if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                     return UNREADABLE
-                digest.update(chunk)
+                digest = hashlib.sha256()
+                total = 0
+                while True:
+                    chunk = os.read(descriptor, _CHUNK)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_hash_bytes:
+                        return UNREADABLE
+                    digest.update(chunk)
+            finally:
+                os.close(descriptor)
+            return f"h:{digest.hexdigest()}"
         finally:
-            os.close(descriptor)
-        return f"h:{digest.hexdigest()}"
+            os.close(parent)
+    except FileNotFoundError:
+        return ABSENT  # a directory on the way is gone
     except OSError:
         return UNREADABLE
 
 
-def decide(kind: str, old: str | None, new: str) -> str | None:
-    """The event a move from signature ``old`` to ``new`` is, or None.  Pure; ``old`` None is a never-observed watch."""
+def decide(kind: str, old: str | None, new: str, good: str | None = None) -> str | None:
+    """The event a move from signature ``old`` to ``new`` is, or None.  Pure; ``old`` None is a never-observed watch.
+    ``good`` is the last signature seen before the file became UNREADABLE: on recovery it is what ``new`` is compared to."""
 
     if kind in ("EXISTS", "NOT_EXISTS"):
         if new == UNREADABLE:
@@ -199,17 +263,17 @@ def decide(kind: str, old: str | None, new: str) -> str | None:
     if new == UNREADABLE:
         return "WATCH_UNREADABLE"
     if new == ABSENT:
-        return "WATCH_VANISHED"
+        return None if old == UNREADABLE and good == ABSENT else "WATCH_VANISHED"
     if old == ABSENT:
         return "WATCH_APPEARED"
-    if old == UNREADABLE:
-        return None  # readable again: re-baselined silently (what changed while unreadable is unknown)
+    if old == UNREADABLE:  # readable again: judge against what was seen before it went unreadable
+        return None if good is None or good == UNREADABLE else decide(kind, good, new)
     return "WATCH_CHANGED"
 
 
-def validate_target(raw: str, roots: tuple[str, ...], kind: str, max_hash_bytes: int) -> str:
+def validate_target(raw: str, roots: tuple[str, ...], kind: str, max_hash_bytes: int, forbidden: tuple[str, ...] = ()) -> str:
     """The resolved path a Human may register, or ``ContractRefusal``.  Refuses ``..``, relative paths, escapes
-    through symlinks, non-regular files and (for sha256) huge files."""
+    through symlinks, non-regular files, (for sha256) huge files and the stores in ``forbidden``."""
 
     if not isinstance(raw, str) or not raw or len(raw) > MAX_PATH or "\x00" in raw or any(ord(c) < 32 for c in raw):
         raise ContractRefusal("WATCH_INVALID", "path must be a non-empty printable string of bounded length")
@@ -222,6 +286,8 @@ def validate_target(raw: str, roots: tuple[str, ...], kind: str, max_hash_bytes:
     real = os.path.realpath(raw)
     if not _inside(real, roots):
         raise ContractRefusal("WATCH_INVALID", "path is outside every configured watch root")
+    if real in forbidden:
+        raise ContractRefusal("WATCH_INVALID", "path is one of the delegation stores")
     try:
         info = os.lstat(real)
     except (FileNotFoundError, NotADirectoryError):
@@ -230,6 +296,8 @@ def validate_target(raw: str, roots: tuple[str, ...], kind: str, max_hash_bytes:
         raise ContractRefusal("WATCH_INVALID", f"path cannot be inspected ({type(error).__name__})") from error
     if not stat.S_ISREG(info.st_mode):
         raise ContractRefusal("WATCH_INVALID", "path must be a regular file")
+    if _is_forbidden(real, forbidden, info):
+        raise ContractRefusal("WATCH_INVALID", "path is one of the delegation stores")
     if kind == "SHA256_CHANGED" and info.st_size > max_hash_bytes:
         raise ContractRefusal("WATCH_INVALID", f"file is larger than the {max_hash_bytes}-byte hashing cap")
     return real
@@ -250,6 +318,7 @@ def _statements() -> tuple[str, ...]:
     interval_s INTEGER NOT NULL CHECK (interval_s BETWEEN 1 AND {MAX_INTERVAL_S}),
     state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'CANCELLED')),
     last_sig TEXT,
+    good_sig TEXT,
     next_check_utc TEXT NOT NULL,
     win_id INTEGER NOT NULL DEFAULT 0,
     win_emitted INTEGER NOT NULL DEFAULT 0,
@@ -303,8 +372,10 @@ class FileWatcher:
     """Every method opens, uses and closes its own connection.  ``roots`` is the Human's allowlist (resolved here)."""
 
     def __init__(self, path: Path, roots: tuple[Path, ...] | list[Path], *, limits: WatchLimits | None = None,
-                 clock: Callable[[], datetime] = utc_now, busy_timeout: float = BUSY_TIMEOUT_S) -> None:
+                 clock: Callable[[], datetime] = utc_now, busy_timeout: float = BUSY_TIMEOUT_S,
+                 protect: tuple[Path, ...] = ()) -> None:
         self.path = path
+        self._forbidden = forbidden_paths(path, *protect)  # its own store and e.g. the delegation ledger
         self._roots = resolve_roots(roots)
         self._limits = limits or WatchLimits()
         self._clock = clock
@@ -379,8 +450,8 @@ class FileWatcher:
             raise ContractRefusal("WATCH_INVALID", f"interval must be an integer from {MIN_INTERVAL_S} to {MAX_INTERVAL_S} seconds")
         if not isinstance(label, str) or len(label) > MAX_LABEL or not _LABEL_OK.match(label):
             raise ContractRefusal("WATCH_INVALID", f"label must be printable text of at most {MAX_LABEL} characters")
-        real = validate_target(path, self._roots, kind, self._limits.max_hash_bytes)
-        baseline = observe(kind, real, self._roots, self._limits.max_hash_bytes)
+        real = validate_target(path, self._roots, kind, self._limits.max_hash_bytes, self._forbidden)
+        baseline = observe(kind, real, self._roots, self._limits.max_hash_bytes, self._forbidden)
         now = self._now()
         watch_id = "wch-" + secrets.token_hex(16)
         with self._write() as connection:
@@ -391,9 +462,9 @@ class FileWatcher:
             # EXISTS / NOT_EXISTS start unobserved so that a condition already true is reported once.
             sig = None if kind in ("EXISTS", "NOT_EXISTS") else baseline
             connection.execute(
-                "INSERT INTO watches (watch_id, label, kind, path, interval_s, state, last_sig, next_check_utc, created_utc, updated_utc) "
-                "VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)",
-                (watch_id, label, kind, real, interval_s, sig, _fmt(now + timedelta(seconds=interval_s)), text, text),
+                "INSERT INTO watches (watch_id, label, kind, path, interval_s, state, last_sig, good_sig, next_check_utc, created_utc, updated_utc) "
+                "VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?)",
+                (watch_id, label, kind, real, interval_s, sig, None if sig == UNREADABLE else sig, _fmt(now + timedelta(seconds=interval_s)), text, text),
             )
         return self.get(watch_id)
 
@@ -422,9 +493,9 @@ class FileWatcher:
 
         now = self._now()
         with self._connect() as connection:
-            rows = [_row(r) for r in connection.execute("SELECT * FROM watches WHERE state = 'ACTIVE' ORDER BY next_check_utc, watch_id")]
+            rows = [_row(r) for r in connection.execute("SELECT * FROM watches WHERE state = 'ACTIVE' ORDER BY next_check_utc, rowid")]
         due = [w for w in rows if _parse(w.next_check_utc) <= now or _parse(w.next_check_utc) > now + timedelta(seconds=w.interval_s)]
-        observed = [(w, observe(w.kind, w.path, self._roots, self._limits.max_hash_bytes)) for w in due[:MAX_CHECKS_PER_TICK]]
+        observed = [(w, observe(w.kind, w.path, self._roots, self._limits.max_hash_bytes, self._forbidden)) for w in due[:MAX_CHECKS_PER_TICK]]
         if not observed:  # nothing to write unless a finished window has something to summarise (no lock, no fsync otherwise)
             with self._connect() as connection:
                 window = connection.execute("SELECT win_id, dropped FROM watch_window WHERE id = 1").fetchone()
@@ -461,7 +532,8 @@ class FileWatcher:
         cur = connection.execute("SELECT * FROM watches WHERE watch_id = ? AND state = 'ACTIVE'", (seen.watch_id,)).fetchone()
         if cur is None or cur["last_sig"] != seen.last_sig:
             return 0  # cancelled, or another process moved it, since we looked
-        event = decide(cur["kind"], cur["last_sig"], sig)
+        event = decide(cur["kind"], cur["last_sig"], sig, cur["good_sig"])
+        good = cur["good_sig"] if sig == UNREADABLE else sig
         win = self._win(now)
         window = connection.execute("SELECT * FROM watch_window WHERE id = 1").fetchone()
         win_emitted = cur["win_emitted"] if cur["win_id"] == win else 0
@@ -484,10 +556,12 @@ class FileWatcher:
                 win_emitted += 1
                 last_kind, last_sig = event, sig
                 wrote = 1
+        elif sig != cur["last_sig"]:
+            last_kind = last_sig = None  # the state moved without an event: the next event is a new one, not a repeat
         connection.execute(
-            "UPDATE watches SET last_sig = ?, next_check_utc = ?, win_id = ?, win_emitted = ?, last_event_kind = ?, "
+            "UPDATE watches SET last_sig = ?, good_sig = ?, next_check_utc = ?, win_id = ?, win_emitted = ?, last_event_kind = ?, "
             "last_event_sig = ?, deduped = ?, dropped = ?, updated_utc = ? WHERE watch_id = ?",
-            (sig, _fmt(now + timedelta(seconds=cur["interval_s"])), win, win_emitted, last_kind, last_sig, deduped, dropped,
+            (sig, good, _fmt(now + timedelta(seconds=cur["interval_s"])), win, win_emitted, last_kind, last_sig, deduped, dropped,
              _fmt(now), cur["watch_id"]),
         )
         return wrote
