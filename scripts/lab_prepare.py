@@ -1,7 +1,7 @@
 """Write and check the lab config for scripts/lab-from-production.sh.
 
 Run with the deployed interpreter, so the checks see the same Settings the
-lab server will load. Usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19] [--chat-turns]
+lab server will load. Usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19] [--chat-turns] [--recall-ledger]
 
 Refuses (exit 1) unless every Path in the parsed lab settings stays inside
 LAB_DIR and the lab port differs from the production port.
@@ -22,6 +22,12 @@ Without ``--r18`` the lab is exactly as before.
 R18 target.  It refuses a lab that does not listen on loopback, a lab on the
 production port, and a lab without subject.history (R19 needs SubjectHistory).
 The production config file is only read, never written.
+
+``--recall-ledger`` (#489/#488) switches the recall-event ledger on in the LAB config only: ``recall_ledger.enabled: true``,
+and the ledger and shadow files are set to fixed relative paths inside the lab directory (never the production ones), so a
+lab run cannot write to production's ledger.  Other recall_ledger settings (``max_page_count``) are kept.  The Path check
+above still refuses any parsed path that leaves the lab.  Without the flag the lab keeps production's setting (off by
+default).  The production config file is only read.
 """
 
 from __future__ import annotations
@@ -107,6 +113,23 @@ def _chat_turns_overrides(raw: dict[str, Any]) -> None:
     raw["api"] = api
 
 
+# Where a lab's recall ledger and shadow files live: inside the lab directory (the lab server runs with it as its working directory).
+LAB_RECALL_LEDGER_PATH = ".suzka/private/recall_ledger/recall_ledger.sqlite3"
+LAB_RECALL_SHADOW_PATH = ".suzka/private/recall_ledger/retention_shadow.sqlite3"
+
+
+def _recall_ledger_overrides(raw: dict[str, Any]) -> None:
+    """Switch the recall ledger on in the raw lab dict, with its files at fixed relative paths inside the lab (whatever
+    production names), keeping the other recall_ledger settings, in the LAB config only."""
+
+    section = raw.get("recall_ledger")
+    section = dict(section) if isinstance(section, dict) else {}
+    section["enabled"] = True
+    section["path"] = LAB_RECALL_LEDGER_PATH
+    section["shadow_path"] = LAB_RECALL_SHADOW_PATH
+    raw["recall_ledger"] = section
+
+
 def _r19_problems(settings: Any) -> list[str]:
     """The ``--r19`` checks, over the parsed lab settings."""
 
@@ -173,12 +196,13 @@ def _refusal_reasons(error: ValueError) -> str:
 
 
 def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
-    if any(flag not in ("--r18", "--r19", "--chat-turns") for flag in flags):
-        print("usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19] [--chat-turns]", file=sys.stderr)
+    if any(flag not in ("--r18", "--r19", "--chat-turns", "--recall-ledger") for flag in flags):
+        print("usage: lab_prepare.py PROD_CONFIG LAB_DIR PORT [--r18] [--r19] [--chat-turns] [--recall-ledger]", file=sys.stderr)
         return 2
     r18 = "--r18" in flags
     r19 = "--r19" in flags
     chat_turns = "--chat-turns" in flags
+    recall_ledger = "--recall-ledger" in flags
     lab = Path(lab_dir).resolve()
     port = int(port_text)
     prod_port = load_settings(prod_config).api.port
@@ -191,12 +215,14 @@ def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
         _r19_overrides(raw)
     if chat_turns:
         _chat_turns_overrides(raw)
+    if recall_ledger:
+        _recall_ledger_overrides(raw)
     lab_config = lab / "config.yaml"
     lab_config.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
     try:
         settings = load_settings(lab_config)
     except ValueError as error:
-        if not (r18 or r19 or chat_turns):
+        if not (r18 or r19 or chat_turns or recall_ledger):
             raise
         # e.g. r18.enabled with a non-loopback api.host (the settings refuse it).
         # Print where and why only, never the offending input values.
@@ -225,6 +251,8 @@ def main(prod_config: str, lab_dir: str, port_text: str, *flags: str) -> int:
 
         if not is_loopback_host(settings.api.host):  # the lab API is for the Human's own browser: loopback only
             problems.append(f"lab api.host {settings.api.host} is not loopback")
+    if recall_ledger and not settings.recall_ledger.enabled:
+        problems.append("lab recall_ledger.enabled is not true")
     registry = lab / settings.adapter_registry.path
     if registry.exists():
         for text in _strings(json.loads(registry.read_text(encoding="utf-8"))):
