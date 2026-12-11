@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from threading import Event, Lock, Thread, current_thread
 
 from suzka.delegation.contracts import ContractRefusal, Reason
@@ -35,6 +36,7 @@ class DelegationTrigger:
         self._lock = Lock()
         self._thread: Thread | None = None
         self._thread_ledger = ThreadLedger()
+        self._tick_hooks: list[Callable[[], object]] = []
         self._last_error: str | None = None  # the signature of the last logged tick failure (log once per distinct error)
 
     def start(self) -> None:
@@ -69,9 +71,23 @@ class DelegationTrigger:
             if self._thread is thread:
                 self._thread = None
 
+    def add_tick_hook(self, hook: Callable[[], object]) -> None:
+        """Run ``hook`` once per tick on this thread (S3: the file Watcher).  Register before ``start``.  A failing hook
+        is logged (class name only) and never stops the Trigger."""
+
+        self._tick_hooks.append(hook)
+
+    def _run_hooks(self) -> None:
+        for hook in self._tick_hooks:
+            try:
+                hook()
+            except Exception as error:
+                _LOG.warning("delegation tick hook failed: %s", type(error).__name__)
+
     def tick(self) -> int:
         """One due check; returns how many delegations fired."""
 
+        self._run_hooks()
         fired = 0
         for delegation_id in self._ledger.sweep().due:
             if not self._ledger.claim(delegation_id):
