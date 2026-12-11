@@ -624,6 +624,30 @@ class DelegationSettings(StrictBaseModel):
     poll_seconds: StrictFloat = Field(default=1.0, ge=0.05, le=60)
 
 
+class DelegationWatchSettings(StrictBaseModel):
+    """Delegation S3 (#430): a read-only local file Watcher whose only effect is a notification row.
+
+    OFF by default: when false there is no file and nothing runs.  It also needs ``delegation.enabled`` (it runs on the
+    Trigger's tick; it has no thread of its own).  ``roots`` is the Human's allowlist of directories; a watch is a
+    single regular file under one of them.  Nothing is ever written to or executed from a watched file, and file
+    content is never read for meaning: only exists / mtime / size / sha256 (hashing capped at ``max_hash_bytes``)."""
+
+    enabled: StrictBool = False
+    path: Path = Path(".suzka/private/delegation/watch.sqlite3")
+    roots: list[Path] = Field(default_factory=list, max_length=16)
+    per_watch_cap: StrictInt = Field(default=5, ge=1, le=1000)
+    global_cap: StrictInt = Field(default=20, ge=1, le=10_000)
+    window_seconds: StrictInt = Field(default=600, ge=10, le=86_400)
+    max_hash_bytes: StrictInt = Field(default=16 * 1024 * 1024, ge=1024, le=64 * 1024 * 1024)
+
+    @field_validator("roots")
+    @classmethod
+    def roots_are_absolute(cls, roots: list[Path]) -> list[Path]:
+        if any(not root.is_absolute() for root in roots):
+            raise ValueError("every watch root must be an absolute path")
+        return roots
+
+
 class RecallLedgerSettings(StrictBaseModel):
     """#489/#488 first slice: the recall-event ledger and its shadow retention score.
 
@@ -832,6 +856,7 @@ class Settings(StrictBaseModel):
     r18: R18Settings = Field(default_factory=R18Settings)
     r19: R19Settings = Field(default_factory=R19Settings)
     delegation: DelegationSettings = Field(default_factory=DelegationSettings)
+    delegation_watch: DelegationWatchSettings = Field(default_factory=DelegationWatchSettings)
     values: ValueSystemSettings = Field(default_factory=ValueSystemSettings)
 
     @model_validator(mode="after")

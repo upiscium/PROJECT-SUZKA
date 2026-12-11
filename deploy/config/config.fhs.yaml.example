@@ -150,6 +150,11 @@ delegation:
   enabled: false
   path: /var/lib/project-suzka/delegation/delegation.sqlite3
   poll_seconds: 1.0
+delegation_watch:
+  # #430 S3: read-only local file Watcher -> notification row (needs delegation.enabled).  OFF: no file.
+  enabled: false
+  path: /var/lib/project-suzka/delegation/watch.sqlite3
+  roots: []
 # IP-11 (#379): the subject's own Goal proposal from an INTEREST Motivation.
 # Inert until the one-time operator activation (POST /api/r16/self-goal/activate).
 self_goal:

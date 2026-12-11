@@ -91,6 +91,7 @@ _PATH_KEYS = (
     ("subject_history", "path"),
     ("r18", "target_path"),
     ("delegation", "path"),
+    ("delegation_watch", "path"),
 )
 
 

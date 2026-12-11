@@ -100,6 +100,7 @@ from suzka.runtime.domain_quarantine import DomainQuarantinePolicy
 from suzka.runtime.event_journal import EventJournalAdmissionBand
 from suzka.delegation.ledger import DelegationLedger
 from suzka.delegation.trigger import DelegationTrigger
+from suzka.delegation.watcher import FileWatcher, WatchLimits
 from suzka.runtime.hard_band_watcher import HARD_BAND_LOG_NAME, HardBandWatcher
 from suzka.runtime.startup_reconciliation import StartupReconciliationCoordinator
 from suzka.r16.decision_issuer import _DecisionIssuer
@@ -359,6 +360,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             trigger = DelegationTrigger(
                 DelegationLedger(app_settings.delegation.path), app_settings.delegation.poll_seconds
             )
+            watch = app_settings.delegation_watch
+            if watch.enabled:  # S3: the read-only file Watcher rides the Trigger's tick (no thread of its own)
+                try:
+                    trigger.add_tick_hook(FileWatcher(
+                        watch.path, watch.roots, protect=(app_settings.delegation.path,),
+                        limits=WatchLimits(watch.per_watch_cap, watch.global_cap, watch.window_seconds, watch.max_hash_bytes),
+                    ).tick)
+                except Exception:  # a bad watch config costs the Watcher only, never the one-shot Trigger
+                    logging.getLogger(__name__).warning("File Watcher could not start; watches are off in this cycle", exc_info=True)
             trigger.start()
         except Exception:
             logging.getLogger(__name__).warning(

@@ -180,6 +180,13 @@ delegation:
   path: .suzka/private/delegation/delegation.sqlite3
   poll_seconds: 1.0
 
+# #430 Delegation S3: a read-only local file Watcher (notification rows only; needs delegation.enabled).
+# `roots` is the Human's allowlist of absolute directories.  Never calls the model.  Off: no file.
+delegation_watch:
+  enabled: false
+  path: .suzka/private/delegation/watch.sqlite3
+  roots: []
+
 # IP-11 (#379): the subject's own Goal proposal from an INTEREST Motivation.
 # Inert until the one-time operator activation (POST /api/r16/self-goal/activate).
 self_goal:
