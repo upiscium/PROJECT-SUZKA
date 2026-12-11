@@ -6,11 +6,22 @@
     python -m suzka.delegation.cli triggers register (--at 2026-12-10T15:00:00+09:00 | --in-seconds N)
                                                      [--within-minutes 60] [--label TEXT] [--key KEY]
     python -m suzka.delegation.cli triggers cancel DELEGATION_ID
+    python -m suzka.delegation.cli schedules list
+    python -m suzka.delegation.cli schedules register (--every-seconds N [--first-at ISO] | --daily HH:MM --tz ZONE
+                                                       | --weekly HH:MM --days mon,thu --tz ZONE)
+                                                      [--within-minutes 60] [--label TEXT] [--key KEY]
+    python -m suzka.delegation.cli schedules cancel SCHEDULE_ID
     python -m suzka.delegation.cli clock reset
 
 It opens the ledger file directly (there is no route and no model call).  The file comes from ``--config`` (default
 ``config.yaml``, the ``delegation`` section, which must have ``enabled: true``) or from ``--db`` (a lab file; the flag
 is not checked).  ``list`` never creates the file.  A naive ``--at`` is read as this machine's local time.
+
+S2 recurring schedules: ``--every-seconds`` is at least 60; ``--daily`` / ``--weekly`` are local wall-clock times in
+the IANA zone given by ``--tz`` (DST rules: see ``suzka.delegation.recurrence``).  An occurrence not fired within
+``--within-minutes`` of its time (after downtime) is dropped; after downtime at most one occurrence fires and the
+notification says how many were skipped.  For a safe retry of an ``--every-seconds`` register give ``--key`` and
+an absolute ``--first-at`` (daily / weekly retries are safe with just ``--key``).
 
 Retrying a ``register`` with the same ``--key`` and a relative ``--in-seconds`` is an IDEMPOTENCY_CONFLICT (the time
 moved); to make a retry safe give both ``--key`` and an absolute ``--at``.  ``clock reset`` forgets the ledger's
@@ -29,10 +40,13 @@ import sys
 
 from suzka.delegation.contracts import ContractRefusal
 from suzka.delegation.ledger import DelegationLedger, Notification
+from suzka.delegation.recurrence import MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, Recurrence, RecurrenceSpec, weekday_mask
 
 DEFAULT_CONFIG = Path("config.yaml")
 MAX_SECONDS = 10 * 366 * 86400.0  # ten years: bounds every duration the Human can type
 MAX_ID = 2**63 - 1
+MAX_WINDOW_MINUTES = 7 * 24 * 60.0
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 BUSY_TIMEOUT_S = 5.0  # a locked ledger is reported after this long, not hung on
 
 
@@ -73,6 +87,33 @@ def _minutes(text: str) -> float:
     return _bounded(text, "--within-minutes", low=1e-6)
 
 
+def _window_minutes(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("--within-minutes must be a number") from error
+    if not math.isfinite(value) or not 1 / 60 <= value <= MAX_WINDOW_MINUTES:
+        raise argparse.ArgumentTypeError(f"--within-minutes must be between 0.0166667 and {MAX_WINDOW_MINUTES:g}")
+    return value
+
+
+def _every_seconds(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("--every-seconds must be a whole number") from error
+    if not MIN_INTERVAL_SECONDS <= value <= MAX_INTERVAL_SECONDS:
+        raise argparse.ArgumentTypeError(f"--every-seconds must be between {MIN_INTERVAL_SECONDS} and {MAX_INTERVAL_SECONDS}")
+    return value
+
+
+def _days(text: str) -> int:
+    names = [part.strip().lower() for part in text.split(",")]
+    if not 1 <= len(names) <= 7 or any(name not in DAY_NAMES for name in names):
+        raise argparse.ArgumentTypeError("--days must be a comma list of mon,tue,wed,thu,fri,sat,sun")
+    return weekday_mask([DAY_NAMES.index(name) for name in names])
+
+
 def _row_id(text: str) -> int:
     try:
         value = int(text)
@@ -99,13 +140,44 @@ def parse_when(at: str | None, in_seconds: float | None, now: datetime) -> datet
 
 def _fmt_notification(n: Notification) -> str:
     state = "read" if n.acked_utc else "NEW "
-    return f"{n.notification_id:>5}  {state}  {n.created_utc}  {n.delegation_id}  {n.label}"
+    skipped = f"  (skipped {n.skipped} earlier)" if n.skipped else ""
+    return f"{n.notification_id:>5}  {state}  {n.created_utc}  {n.delegation_id}  {n.label}{skipped}"
+
+
+def _spec(args: argparse.Namespace, now: datetime) -> RecurrenceSpec:
+    chosen = [v for v in (args.every_seconds, args.daily, args.weekly) if v is not None]
+    if len(chosen) != 1:
+        raise CliError("give exactly one of --every-seconds, --daily and --weekly")
+    if args.every_seconds is not None:
+        if args.tz is not None or args.days is not None:
+            raise CliError("--tz and --days do not go with --every-seconds")
+        first = parse_when(args.first_at, None if args.first_at else float(args.every_seconds), now)
+        return RecurrenceSpec(Recurrence.INTERVAL, interval_seconds=args.every_seconds, anchor=first.replace(microsecond=0))
+    if args.first_at is not None:
+        raise CliError("--first-at goes with --every-seconds only")
+    if args.tz is None:
+        raise CliError("--daily and --weekly need --tz (an IANA zone such as Asia/Tokyo)")
+    if args.daily is not None:
+        if args.days is not None:
+            raise CliError("--days goes with --weekly")
+        return RecurrenceSpec(Recurrence.DAILY, tz=args.tz, at=args.daily)
+    if args.days is None:
+        raise CliError("--weekly needs --days")
+    return RecurrenceSpec(Recurrence.WEEKLY, tz=args.tz, at=args.weekly, weekdays=args.days)
+
+
+def _fmt_spec(spec: RecurrenceSpec) -> str:
+    if spec.kind is Recurrence.INTERVAL:
+        return f"every {spec.interval_seconds}s from {spec.anchor:%Y-%m-%dT%H:%M:%SZ}"
+    days = "" if spec.kind is Recurrence.DAILY else " " + ",".join(n for i, n in enumerate(DAY_NAMES) if spec.weekdays >> i & 1)
+    return f"{spec.kind.value.lower()} {spec.at} {spec.tz}{days}"
 
 
 def run(args: argparse.Namespace) -> list[str]:
     path = resolve_path(args.config, args.db)
     writes = (args.group, args.action) in {
-        ("notifications", "ack"), ("triggers", "register"), ("triggers", "cancel"), ("clock", "reset")}
+        ("notifications", "ack"), ("triggers", "register"), ("triggers", "cancel"), ("clock", "reset"),
+        ("schedules", "register"), ("schedules", "cancel")}
     if not writes and not path.exists():
         return ["(no ledger yet)"]
     ledger = DelegationLedger(path, busy_timeout=BUSY_TIMEOUT_S)
@@ -115,6 +187,21 @@ def run(args: argparse.Namespace) -> list[str]:
             return [_fmt_notification(i) for i in items] or ["(no notifications)"]
         item = ledger.ack(args.id)
         return [f"acknowledged {item.notification_id} at {item.acked_utc}"]
+    if args.group == "schedules":
+        if args.action == "list":
+            return [
+                f"{r.schedule_id}  {r.state:<9} {_fmt_spec(r.spec)}  next {r.next_due:%Y-%m-%dT%H:%M:%SZ}  window {r.late_window_seconds}s  {r.label}"
+                for r in ledger.list_schedules()
+            ] or ["(no schedules)"]
+        if args.action == "cancel":
+            cancelled = ledger.cancel_schedule(args.id)
+            return [f"{cancelled.schedule_id} is {cancelled.state}"]
+        now = datetime.now(UTC)
+        key = args.key or "cli-" + secrets.token_hex(8)
+        created = ledger.register_schedule(
+            spec=_spec(args, now), late_window_seconds=math.ceil(args.within_minutes * 60), label=args.label, idempotency_key=key
+        )
+        return [f"registered {created.schedule_id} ({created.state}) {_fmt_spec(created.spec)} next {created.next_due:%Y-%m-%dT%H:%M:%SZ} key {key}"]
     if args.action == "list":
         return [
             f"{d.delegation_id}  {d.state.value:<9} fire {d.fire_at:%Y-%m-%dT%H:%M:%SZ}  until {d.expires_at:%Y-%m-%dT%H:%M:%SZ}  {d.label}"
@@ -153,6 +240,19 @@ def build_parser() -> argparse.ArgumentParser:
     register.add_argument("--label", default="")
     register.add_argument("--key", help="idempotency key (default: random)")
     triggers.add_parser("cancel").add_argument("id")
+    schedules = groups.add_parser("schedules").add_subparsers(dest="action", required=True)
+    schedules.add_parser("list")
+    recurring = schedules.add_parser("register")
+    recurring.add_argument("--every-seconds", type=_every_seconds)
+    recurring.add_argument("--first-at", help="interval only: the first occurrence (ISO 8601); default now + the interval")
+    recurring.add_argument("--daily", metavar="HH:MM")
+    recurring.add_argument("--weekly", metavar="HH:MM")
+    recurring.add_argument("--days", type=_days, help="with --weekly: mon,tue,...")
+    recurring.add_argument("--tz", help="IANA zone for --daily / --weekly, e.g. Asia/Tokyo")
+    recurring.add_argument("--within-minutes", type=_window_minutes, default=60.0, help="late-fire window per occurrence")
+    recurring.add_argument("--label", default="")
+    recurring.add_argument("--key", help="idempotency key (default: random)")
+    schedules.add_parser("cancel").add_argument("id")
     groups.add_parser("clock").add_subparsers(dest="action", required=True).add_parser("reset")
     return parser
 

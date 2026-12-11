@@ -13,6 +13,23 @@ times and the Human's own short ``label``; it never holds anything the model sai
 * ``notifications`` is what the Human reads.  One row per delegation at most (UNIQUE); the only update allowed is
   ``acked_utc`` going from NULL to a time.  Rows are never deleted.
 * Events are append-only.  Times are UTC, ``...Z`` strings; the clock is injected.
+
+S2 (recurring schedules).  A ``schedules`` row is the parent: a recurrence spec (see ``recurrence``), a late window and
+``next_due_utc``, the first occurrence not yet materialized.  Each occurrence is an ordinary delegation row (kind
+OCCURRENCE) that goes through the very same claim / fire / expire, so nothing below this paragraph changes for it.
+
+* Materializing (inside ``sweep``, one write transaction): when ``next_due_utc <= now`` the occurrence row is inserted
+  ARMED and ``next_due_utc`` advances to the first occurrence after ``now``, atomically.  Rows are unique per
+  (schedule, occurrence time), so a restart or a second process cannot make the same occurrence twice.
+* Missed-fire policy: after downtime several occurrences may be due.  Only the LATEST is materialized (it fires if it
+  is still inside its late window, else it expires like any late delegation) and ``skipped`` on its row, and on its
+  notification, says how many earlier ones were dropped.  There is never a catch-up burst, and the next occurrence is
+  computed from ``now``.
+* ``cancel_schedule`` stops all future occurrences and cancels the ARMED ones; one already CLAIMED is not recalled (the
+  fire wins, as for a one-shot).  A SQL trigger refuses an occurrence of a cancelled schedule.
+* Clock: a regressed reading materializes nothing.  When the high-water mark heals itself after a far-behind reading
+  (a poisoned future mark), a schedule whose ``next_due_utc`` is later than its real next occurrence is re-anchored to
+  that occurrence, so one far-future reading cannot silence a schedule.
 """
 
 from __future__ import annotations
@@ -29,8 +46,17 @@ import sqlite3
 import time
 from typing import Final
 
+from suzka.delegation.recurrence import (
+    ALL_WEEKDAYS,
+    MAX_INTERVAL_SECONDS,
+    Recurrence,
+    RecurrenceSpec,
+    first_occurrence,
+    latest_due,
+)
 from suzka.delegation.contracts import (
     SCHEMA_VERSION as ENVELOPE_VERSION,
+    MAX_LABEL,
     TRANSITIONS,
     Action,
     ContractRefusal,
@@ -45,11 +71,14 @@ from suzka.delegation.contracts import (
     step,
 )
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2  # 2 = S2 (schedules, occurrence columns); an S1 file is refused, never migrated
+_KEY: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}")
 _FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 BUSY_TIMEOUT_S: Final = 5.0  # short, so stop() never waits long behind a locked file
 MAX_REGRESSION: Final = timedelta(hours=1)  # a clock further behind than this is a reset, not a small step back
 HIGH_WATER_STEP: Final = timedelta(seconds=30)  # the high-water mark is rewritten at most this often when nothing is due
+MAX_ACTIVE_SCHEDULES: Final = 100
+MAX_LATE_WINDOW_SECONDS: Final = 7 * 86400
 
 
 def utc_now() -> datetime:
@@ -75,6 +104,8 @@ class DelegationRow:
     reason: Reason
     created_utc: str
     updated_utc: str
+    schedule_id: str | None = None  # S2: the parent schedule of an OCCURRENCE
+    skipped: int = 0  # S2: occurrences dropped before this one (missed-fire policy)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +115,21 @@ class Notification:
     label: str
     created_utc: str
     acked_utc: str | None
+    schedule_id: str | None = None
+    skipped: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleRow:
+    schedule_id: str
+    idempotency_key: str
+    spec: RecurrenceSpec
+    late_window_seconds: int
+    label: str
+    state: str  # ACTIVE | CANCELLED
+    next_due: datetime
+    created_utc: str
+    updated_utc: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +137,7 @@ class Sweep:
     due: tuple[str, ...]  # ARMED delegations that are due and should be claimed now
     expired: int
     clock_regressed: bool
+    scheduled: int = 0  # S2: occurrences materialized by this sweep
 
 
 _TRIGGER_NAME = re.compile(r"^\s*CREATE TRIGGER (\w+)\b")
@@ -113,11 +160,32 @@ def _statements() -> tuple[str, ...]:
         f"(NEW.from_state = '{old.value}' AND NEW.to_state IN ({','.join(repr(n.value) for n in sorted(news, key=str))}))"
         for old, news in TRANSITIONS.items() if news
     )
+    kinds = ",".join(f"'{r.value}'" for r in Recurrence)
     return (
+        f"""CREATE TABLE schedules (
+    schedule_id TEXT PRIMARY KEY NOT NULL CHECK (length(schedule_id) = 36 AND schedule_id GLOB 'sch-[0-9a-f]*'),
+    idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) BETWEEN 1 AND 128),
+    recurrence TEXT NOT NULL CHECK (recurrence IN ({kinds})),
+    interval_seconds INTEGER,
+    anchor_utc TEXT,
+    tz TEXT,
+    local_time TEXT,
+    weekdays INTEGER NOT NULL CHECK (weekdays BETWEEN 1 AND {ALL_WEEKDAYS}),
+    late_window_seconds INTEGER NOT NULL CHECK (late_window_seconds BETWEEN 1 AND {MAX_LATE_WINDOW_SECONDS}),
+    label TEXT NOT NULL CHECK (length(label) <= 120),
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'CANCELLED')),
+    next_due_utc TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    CHECK ((recurrence = 'INTERVAL' AND interval_seconds BETWEEN 60 AND {MAX_INTERVAL_SECONDS} AND anchor_utc IS NOT NULL
+            AND tz IS NULL AND local_time IS NULL AND weekdays = {ALL_WEEKDAYS})
+        OR (recurrence IN ('DAILY', 'WEEKLY') AND interval_seconds IS NULL AND anchor_utc IS NULL AND tz IS NOT NULL
+            AND local_time IS NOT NULL AND length(local_time) = 5 AND (recurrence = 'WEEKLY' OR weekdays = {ALL_WEEKDAYS})))
+) STRICT""",
         f"""CREATE TABLE delegations (
     delegation_id TEXT PRIMARY KEY NOT NULL CHECK (length(delegation_id) = 36 AND delegation_id GLOB 'dlg-[0-9a-f]*'),
     idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) BETWEEN 1 AND 128),
-    kind TEXT NOT NULL CHECK (kind IN ('{Kind.ONE_SHOT.value}')),
+    kind TEXT NOT NULL CHECK (kind IN ('{Kind.ONE_SHOT.value}', '{Kind.OCCURRENCE.value}')),
     requester TEXT NOT NULL CHECK (requester IN ('{Requester.HUMAN.value}')),
     action TEXT NOT NULL CHECK (action IN ('{Action.NOTIFY.value}')),
     fire_at TEXT NOT NULL,
@@ -127,8 +195,14 @@ def _statements() -> tuple[str, ...]:
     state TEXT NOT NULL CHECK (state IN ({states})),
     reason TEXT NOT NULL CHECK (reason IN ({reasons})),
     created_utc TEXT NOT NULL,
-    updated_utc TEXT NOT NULL
+    updated_utc TEXT NOT NULL,
+    schedule_id TEXT REFERENCES schedules (schedule_id),
+    occurrence_utc TEXT,
+    skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped >= 0),
+    CHECK ((kind = 'ONE_SHOT' AND schedule_id IS NULL AND occurrence_utc IS NULL AND skipped = 0)
+        OR (kind = 'OCCURRENCE' AND schedule_id IS NOT NULL AND occurrence_utc IS NOT NULL AND occurrence_utc = fire_at))
 ) STRICT""",
+        "CREATE UNIQUE INDEX delegations_one_per_occurrence ON delegations (schedule_id, occurrence_utc)",
         f"""CREATE TABLE delegation_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     delegation_id TEXT NOT NULL REFERENCES delegations (delegation_id),
@@ -140,10 +214,12 @@ def _statements() -> tuple[str, ...]:
         """CREATE TABLE notifications (
     notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
     delegation_id TEXT NOT NULL UNIQUE REFERENCES delegations (delegation_id),
-    kind TEXT NOT NULL CHECK (kind IN ('TRIGGER_FIRED')),
+    kind TEXT NOT NULL CHECK (kind IN ('TRIGGER_FIRED', 'SCHEDULE_FIRED')),
     label TEXT NOT NULL CHECK (length(label) <= 120),
     created_utc TEXT NOT NULL,
-    acked_utc TEXT
+    acked_utc TEXT,
+    schedule_id TEXT,
+    skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped >= 0)
 ) STRICT""",
         "CREATE TABLE clock_seen (id INTEGER PRIMARY KEY CHECK (id = 1), last_seen_utc TEXT NOT NULL) STRICT",
         """CREATE TRIGGER delegations_born_requested BEFORE INSERT ON delegations
@@ -176,6 +252,7 @@ BEGIN SELECT RAISE(ABORT, 'illegal delegation state transition'); END""",
 WHEN NEW.delegation_id IS NOT OLD.delegation_id OR NEW.idempotency_key IS NOT OLD.idempotency_key OR NEW.kind IS NOT OLD.kind
     OR NEW.requester IS NOT OLD.requester OR NEW.action IS NOT OLD.action OR NEW.fire_at IS NOT OLD.fire_at
     OR NEW.expires_at IS NOT OLD.expires_at OR NEW.label IS NOT OLD.label OR NEW.created_utc IS NOT OLD.created_utc
+    OR NEW.schedule_id IS NOT OLD.schedule_id OR NEW.occurrence_utc IS NOT OLD.occurrence_utc OR NEW.skipped IS NOT OLD.skipped
 BEGIN SELECT RAISE(ABORT, 'a delegation''s request never changes'); END""",
         """CREATE TRIGGER delegations_terminal_is_final BEFORE UPDATE ON delegations
 WHEN OLD.state IN ('NOTIFIED', 'CANCELLED', 'EXPIRED', 'FAILED')
@@ -183,8 +260,25 @@ BEGIN SELECT RAISE(ABORT, 'a terminal delegation never changes'); END""",
         "CREATE TRIGGER notifications_no_delete BEFORE DELETE ON notifications BEGIN SELECT RAISE(ABORT, 'notifications are never deleted'); END",
         """CREATE TRIGGER notifications_only_ack BEFORE UPDATE ON notifications
 WHEN NEW.notification_id IS NOT OLD.notification_id OR NEW.delegation_id IS NOT OLD.delegation_id OR NEW.kind IS NOT OLD.kind
-    OR NEW.label IS NOT OLD.label OR NEW.created_utc IS NOT OLD.created_utc OR OLD.acked_utc IS NOT NULL OR NEW.acked_utc IS NULL
+    OR NEW.label IS NOT OLD.label OR NEW.created_utc IS NOT OLD.created_utc OR NEW.schedule_id IS NOT OLD.schedule_id
+    OR NEW.skipped IS NOT OLD.skipped OR OLD.acked_utc IS NOT NULL OR NEW.acked_utc IS NULL
 BEGIN SELECT RAISE(ABORT, 'a notification can only be acknowledged, once'); END""",
+        """CREATE TRIGGER schedules_born_active BEFORE INSERT ON schedules
+WHEN NEW.state IS NOT 'ACTIVE'
+BEGIN SELECT RAISE(ABORT, 'a schedule starts ACTIVE'); END""",
+        "CREATE TRIGGER schedules_no_delete BEFORE DELETE ON schedules BEGIN SELECT RAISE(ABORT, 'schedules are never deleted'); END",
+        """CREATE TRIGGER schedules_cancelled_is_final BEFORE UPDATE ON schedules
+WHEN OLD.state = 'CANCELLED'
+BEGIN SELECT RAISE(ABORT, 'a cancelled schedule never changes'); END""",
+        """CREATE TRIGGER schedules_only_cursor_and_cancel BEFORE UPDATE ON schedules
+WHEN NEW.schedule_id IS NOT OLD.schedule_id OR NEW.idempotency_key IS NOT OLD.idempotency_key OR NEW.recurrence IS NOT OLD.recurrence
+    OR NEW.interval_seconds IS NOT OLD.interval_seconds OR NEW.anchor_utc IS NOT OLD.anchor_utc OR NEW.tz IS NOT OLD.tz
+    OR NEW.local_time IS NOT OLD.local_time OR NEW.weekdays IS NOT OLD.weekdays OR NEW.late_window_seconds IS NOT OLD.late_window_seconds
+    OR NEW.label IS NOT OLD.label OR NEW.created_utc IS NOT OLD.created_utc OR NEW.state NOT IN ('ACTIVE', 'CANCELLED')
+BEGIN SELECT RAISE(ABORT, 'a schedule''s request never changes; only its cursor and its cancellation do'); END""",
+        """CREATE TRIGGER occurrences_need_an_active_schedule BEFORE INSERT ON delegations
+WHEN NEW.schedule_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM schedules WHERE schedule_id = NEW.schedule_id AND state = 'ACTIVE')
+BEGIN SELECT RAISE(ABORT, 'an occurrence needs an ACTIVE schedule'); END""",
         f"PRAGMA user_version = {SCHEMA_VERSION}",
     )
 
@@ -266,12 +360,29 @@ class DelegationLedger:
     def _row(row: sqlite3.Row) -> DelegationRow:
         return DelegationRow(
             row["delegation_id"], row["idempotency_key"], _parse(row["fire_at"]), _parse(row["expires_at"]), row["label"],
-            State(row["state"]), Reason(row["reason"]), row["created_utc"], row["updated_utc"],
+            State(row["state"]), Reason(row["reason"]), row["created_utc"], row["updated_utc"], row["schedule_id"], row["skipped"],
         )
 
     @staticmethod
     def _notification(row: sqlite3.Row) -> Notification:
-        return Notification(row["notification_id"], row["delegation_id"], row["label"], row["created_utc"], row["acked_utc"])
+        return Notification(
+            row["notification_id"], row["delegation_id"], row["label"], row["created_utc"], row["acked_utc"], row["schedule_id"], row["skipped"]
+        )
+
+    @staticmethod
+    def _schedule(row: sqlite3.Row) -> ScheduleRow:
+        spec = RecurrenceSpec(
+            Recurrence(row["recurrence"]),
+            interval_seconds=row["interval_seconds"],
+            anchor=None if row["anchor_utc"] is None else _parse(row["anchor_utc"]),
+            tz=row["tz"],
+            at=row["local_time"],
+            weekdays=row["weekdays"],
+        )
+        return ScheduleRow(
+            row["schedule_id"], row["idempotency_key"], spec, row["late_window_seconds"], row["label"], row["state"],
+            _parse(row["next_due_utc"]), row["created_utc"], row["updated_utc"],
+        )
 
     def _move(self, connection: sqlite3.Connection, delegation_id: str, event: Event, reason: Reason, now: str) -> bool:
         """Apply ``event`` inside the caller's transaction.  False: a duplicate (nothing written); an illegal move raises."""
@@ -346,6 +457,100 @@ class DelegationLedger:
                 self._move(connection, row["delegation_id"], Event.ACK, Reason.ACKNOWLEDGED, now)
         return self.get_notification(notification_id)
 
+    def register_schedule(self, *, spec: RecurrenceSpec, late_window_seconds: int, label: str, idempotency_key: str) -> ScheduleRow:
+        """Create a recurring schedule (ACTIVE).  Only the Human's CLI calls this.  The first occurrence is the first one
+        at or after now (an interval schedule: its anchor).  The same key with the same request returns the same schedule."""
+
+        now = self._now()
+        if type(spec) is not RecurrenceSpec:
+            raise ContractRefusal("SCHEDULE_INVALID", "spec must be a RecurrenceSpec")
+        if type(idempotency_key) is not str or not _KEY.fullmatch(idempotency_key):
+            raise ContractRefusal("SCHEDULE_INVALID", "idempotency_key form")
+        if type(label) is not str or len(label) > MAX_LABEL or not label.isprintable():
+            raise ContractRefusal("SCHEDULE_INVALID", "label must be short printable display text")
+        if type(late_window_seconds) is not int or not 1 <= late_window_seconds <= MAX_LATE_WINDOW_SECONDS:
+            raise ContractRefusal("SCHEDULE_INVALID", f"the late window must be 1..{MAX_LATE_WINDOW_SECONDS} whole seconds")
+        first = first_occurrence(spec, now)
+        with self._write() as connection:
+            row = connection.execute("SELECT * FROM schedules WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+            if row is not None:
+                existing = self._schedule(row)
+                if (existing.spec, existing.late_window_seconds, existing.label) != (spec, late_window_seconds, label):
+                    raise ContractRefusal("IDEMPOTENCY_CONFLICT", "that key was used for another request")
+                return existing
+            active = connection.execute("SELECT count(*) FROM schedules WHERE state = 'ACTIVE'").fetchone()[0]
+            if active >= MAX_ACTIVE_SCHEDULES:
+                raise ContractRefusal("SCHEDULE_LIMIT", f"at most {MAX_ACTIVE_SCHEDULES} active schedules")
+            schedule_id = "sch-" + secrets.token_hex(16)
+            text = _fmt(now)
+            connection.execute(
+                "INSERT INTO schedules (schedule_id, idempotency_key, recurrence, interval_seconds, anchor_utc, tz, local_time, weekdays, "
+                "late_window_seconds, label, state, next_due_utc, created_utc, updated_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)",
+                (schedule_id, idempotency_key, spec.kind.value, spec.interval_seconds, None if spec.anchor is None else _fmt(spec.anchor),
+                 spec.tz, spec.at, spec.weekdays, late_window_seconds, label, _fmt(first), text, text),
+            )
+        return self.get_schedule(schedule_id)
+
+    def cancel_schedule(self, schedule_id: str) -> ScheduleRow:
+        """Stop all future occurrences and cancel the ARMED ones.  An occurrence already CLAIMED (or FIRED) is not recalled.
+        Cancelling twice is a no-op."""
+
+        with self._write() as connection:
+            row = connection.execute("SELECT state FROM schedules WHERE schedule_id = ?", (schedule_id,)).fetchone()
+            if row is None:
+                raise ContractRefusal("SCHEDULE_UNKNOWN", "no such schedule")
+            if row["state"] == "ACTIVE":
+                now = _fmt(self._now())
+                connection.execute("UPDATE schedules SET state = 'CANCELLED', updated_utc = ? WHERE schedule_id = ?", (now, schedule_id))
+                for armed in connection.execute(
+                    "SELECT delegation_id FROM delegations WHERE schedule_id = ? AND state = 'ARMED'", (schedule_id,)
+                ).fetchall():
+                    self._move(connection, armed["delegation_id"], Event.CANCEL, Reason.CANCELLED_BY_HUMAN, now)
+        return self.get_schedule(schedule_id)
+
+    def _materialize(self, connection: sqlite3.Connection, schedule: ScheduleRow, now: datetime, healed: bool) -> int:
+        """Inside the sweep's write transaction: turn what is due of one ACTIVE schedule into at most one ARMED occurrence
+        and advance ``next_due`` to the first occurrence after ``now``.  Returns 1 when an occurrence row was written."""
+
+        spec, due = schedule.spec, schedule.next_due
+        if healed:  # a poisoned far-future mark left a later cursor than the real next occurrence: re-anchor it
+            real = first_occurrence(spec, now)
+            if due > real:
+                due = real
+                connection.execute("UPDATE schedules SET next_due_utc = ?, updated_utc = ? WHERE schedule_id = ?",
+                                   (_fmt(real), _fmt(now), schedule.schedule_id))
+        if due > now:
+            return 0
+        latest, skipped = latest_due(spec, due, now)
+        following = first_occurrence(spec, now + timedelta(microseconds=1))
+        key = f"{schedule.schedule_id}:{latest:%Y%m%dT%H%M%SZ}"
+        written = 0
+        if connection.execute(
+            "SELECT 1 FROM delegations WHERE schedule_id = ? AND occurrence_utc = ?", (schedule.schedule_id, _fmt(latest))
+        ).fetchone() is None:
+            envelope = DelegationEnvelope(
+                "dlg-" + secrets.token_hex(16), key, Kind.OCCURRENCE, Requester.HUMAN, Action.NOTIFY,
+                latest, latest + timedelta(seconds=schedule.late_window_seconds), now, schedule.label,
+            )
+            text = _fmt(now)
+            connection.execute(
+                "INSERT INTO delegations (delegation_id, idempotency_key, kind, requester, action, fire_at, expires_at, label, "
+                "schema_version, state, reason, created_utc, updated_utc, schedule_id, occurrence_utc, skipped) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REQUESTED', 'REQUESTED', ?, ?, ?, ?, ?)",
+                (envelope.delegation_id, key, envelope.kind.value, envelope.requester.value, envelope.action.value,
+                 _fmt(envelope.fire_at), _fmt(envelope.expires_at), envelope.label, envelope.schema_version, text, text,
+                 schedule.schedule_id, _fmt(latest), skipped),
+            )
+            connection.execute(
+                "INSERT INTO delegation_events (delegation_id, from_state, to_state, reason, at_utc) "
+                "VALUES (?, NULL, 'REQUESTED', 'REQUESTED', ?)", (envelope.delegation_id, text),
+            )
+            self._move(connection, envelope.delegation_id, Event.ARM, Reason.ARMED, text)
+            written = 1
+        connection.execute("UPDATE schedules SET next_due_utc = ?, updated_utc = ? WHERE schedule_id = ?",
+                           (_fmt(following), _fmt(now), schedule.schedule_id))
+        return written
+
     # -- the Trigger's side -------------------------------------------------------------------------------------
 
     def sweep(self, now: datetime | None = None) -> Sweep:
@@ -363,34 +568,38 @@ class DelegationLedger:
         with self._connect() as connection:  # cheap read first
             seen = connection.execute("SELECT last_seen_utc FROM clock_seen WHERE id = 1").fetchone()
             armed = connection.execute("SELECT fire_at, expires_at FROM delegations WHERE state = 'ARMED'").fetchall()
+            schedules = connection.execute("SELECT next_due_utc FROM schedules WHERE state = 'ACTIVE'").fetchall()
         last = None if seen is None else _parse(seen["last_seen_utc"])
-        if not armed:
+        if not armed and not schedules:
             return Sweep((), 0, last is not None and now < last and last - now <= MAX_REGRESSION)
         if last is not None and last - MAX_REGRESSION <= now < last:
             return Sweep((), 0, True)  # a small step back: decide nothing, write nothing
         if last is not None and last <= now < last + HIGH_WATER_STEP and not any(
             now >= _parse(r["fire_at"]) or now > _parse(r["expires_at"]) for r in armed
-        ):
+        ) and not any(now >= _parse(r["next_due_utc"]) for r in schedules):
             return Sweep((), 0, False)  # nothing due and the mark is fresh enough
         due: list[str] = []
-        expired = 0
+        expired = scheduled = 0
         with self._write() as connection:
             seen = connection.execute("SELECT last_seen_utc FROM clock_seen WHERE id = 1").fetchone()
             last = None if seen is None else _parse(seen["last_seen_utc"])
             regressed = last is not None and last - MAX_REGRESSION <= now < last
+            healed = last is not None and now < last - MAX_REGRESSION
             if not regressed:
                 connection.execute(
                     "INSERT INTO clock_seen (id, last_seen_utc) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET last_seen_utc = excluded.last_seen_utc",
                     (_fmt(now),),
                 )
                 last = None if last is not None and now < last else last  # a far-behind mark was a reset
+                for schedule_row in connection.execute("SELECT * FROM schedules WHERE state = 'ACTIVE' ORDER BY schedule_id").fetchall():
+                    scheduled += self._materialize(connection, self._schedule(schedule_row), now, healed)
             for row in connection.execute("SELECT * FROM delegations WHERE state = 'ARMED' ORDER BY fire_at, delegation_id").fetchall():
                 verdict = judge_due(now, _parse(row["fire_at"]), _parse(row["expires_at"]), last)
                 if verdict is Due.EXPIRE:
                     expired += self._move(connection, row["delegation_id"], Event.EXPIRE, Reason.EXPIRED, _fmt(now))
                 elif verdict is Due.FIRE:
                     due.append(row["delegation_id"])
-        return Sweep(tuple(due), expired, regressed)
+        return Sweep(tuple(due), expired, regressed, scheduled)
 
     def reset_clock(self) -> None:
         """Human reset path: forget the clock high-water mark (the next sweep records the current reading)."""
@@ -420,10 +629,13 @@ class DelegationLedger:
         with self._write() as connection:
             now = _fmt(self._now())
             if self._move(connection, delegation_id, Event.FIRE, Reason.FIRED, now):
-                label = connection.execute("SELECT label FROM delegations WHERE delegation_id = ?", (delegation_id,)).fetchone()["label"]
+                source = connection.execute(
+                    "SELECT label, schedule_id, skipped FROM delegations WHERE delegation_id = ?", (delegation_id,)
+                ).fetchone()
                 connection.execute(
-                    "INSERT INTO notifications (delegation_id, kind, label, created_utc) VALUES (?, 'TRIGGER_FIRED', ?, ?)",
-                    (delegation_id, label, now),
+                    "INSERT INTO notifications (delegation_id, kind, label, created_utc, schedule_id, skipped) VALUES (?, ?, ?, ?, ?, ?)",
+                    (delegation_id, "TRIGGER_FIRED" if source["schedule_id"] is None else "SCHEDULE_FIRED", source["label"], now,
+                     source["schedule_id"], source["skipped"]),
                 )
             row = connection.execute("SELECT * FROM notifications WHERE delegation_id = ?", (delegation_id,)).fetchone()
         return self._notification(row)
@@ -454,6 +666,17 @@ class DelegationLedger:
         with self._connect() as connection:
             return [self._row(r) for r in connection.execute("SELECT * FROM delegations ORDER BY fire_at, delegation_id")]
 
+    def get_schedule(self, schedule_id: str) -> ScheduleRow:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM schedules WHERE schedule_id = ?", (schedule_id,)).fetchone()
+        if row is None:
+            raise ContractRefusal("SCHEDULE_UNKNOWN", "no such schedule")
+        return self._schedule(row)
+
+    def list_schedules(self) -> list[ScheduleRow]:
+        with self._connect() as connection:
+            return [self._schedule(r) for r in connection.execute("SELECT * FROM schedules ORDER BY created_utc, schedule_id")]
+
     def events(self, delegation_id: str) -> list[tuple[str | None, str, str]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -476,4 +699,4 @@ class DelegationLedger:
         return [self._notification(r) for r in rows]
 
 
-__all__ = ["SCHEMA_VERSION", "DelegationLedger", "DelegationRow", "Notification", "Sweep", "utc_now"]
+__all__ = ["SCHEMA_VERSION", "DelegationLedger", "DelegationRow", "Notification", "ScheduleRow", "Sweep", "utc_now"]
