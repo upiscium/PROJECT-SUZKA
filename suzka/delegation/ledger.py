@@ -30,6 +30,14 @@ OCCURRENCE) that goes through the very same claim / fire / expire, so nothing be
 * Clock: a regressed reading materializes nothing.  When the high-water mark heals itself after a far-behind reading
   (a poisoned future mark), a schedule whose ``next_due_utc`` is later than its real next occurrence is re-anchored to
   that occurrence, so one far-future reading cannot silence a schedule.
+* A schedule that cannot be computed (unknown zone, a reading past the supported years) is skipped for that sweep and
+  logged once; it never blocks other schedules, one-shots or the clock mark.
+
+Known limits.  (1) A far-future clock reading materializes (and may fire or expire) that reading's occurrence; the
+already-materialized row for that occurrence time then suppresses the real one if the clock later returns, so one
+occurrence per schedule can be lost or fired early, and it is never fired again.  (2) The missed-occurrence count is
+capped at ``recurrence.MAX_CATCHUP_STEPS`` (100,000 daily / weekly steps), so after a gap of centuries the occurrence
+chosen is not the true latest one and simply EXPIRES (no notification).
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import logging
 import os
 import re
 from pathlib import Path
@@ -71,6 +80,7 @@ from suzka.delegation.contracts import (
     step,
 )
 
+_LOG = logging.getLogger(__name__)
 SCHEMA_VERSION: Final = 2  # 2 = S2 (schedules, occurrence columns); an S1 file is refused, never migrated
 _KEY: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}")
 _FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -290,6 +300,7 @@ class DelegationLedger:
         self.path = path
         self._clock = clock
         self._busy_timeout = busy_timeout
+        self._skipped_schedules: set[tuple[str, str]] = set()  # (schedule id, error class) already logged
         if path.is_symlink():
             raise ContractRefusal("STORE_INVALID", "the ledger must not be a symlink")
         created = not path.parent.exists()
@@ -508,6 +519,25 @@ class DelegationLedger:
                     self._move(connection, armed["delegation_id"], Event.CANCEL, Reason.CANCELLED_BY_HUMAN, now)
         return self.get_schedule(schedule_id)
 
+    def _materialize_guarded(self, connection: sqlite3.Connection, row: sqlite3.Row, now: datetime, healed: bool) -> int:
+        """One schedule must never block the rest of the sweep (other schedules, S1 one-shots, the clock mark).  A schedule
+        that cannot be computed (a zone missing from the tz database, a reading beyond the supported years) is left
+        unchanged and skipped, logged once per schedule and error class; a savepoint undoes anything it half wrote."""
+
+        connection.execute("SAVEPOINT materialize")
+        try:
+            written = self._materialize(connection, self._schedule(row), now, healed)
+        except (ValueError, KeyError, OverflowError) as error:  # ContractRefusal and ZoneInfoNotFoundError are among these
+            connection.execute("ROLLBACK TO materialize")
+            connection.execute("RELEASE materialize")
+            marker = (row["schedule_id"], type(error).__name__)
+            if marker not in self._skipped_schedules:
+                self._skipped_schedules.add(marker)
+                _LOG.warning("delegation schedule %s skipped this sweep (%s)", row["schedule_id"], type(error).__name__)
+            return 0
+        connection.execute("RELEASE materialize")
+        return written
+
     def _materialize(self, connection: sqlite3.Connection, schedule: ScheduleRow, now: datetime, healed: bool) -> int:
         """Inside the sweep's write transaction: turn what is due of one ACTIVE schedule into at most one ARMED occurrence
         and advance ``next_due`` to the first occurrence after ``now``.  Returns 1 when an occurrence row was written."""
@@ -592,7 +622,7 @@ class DelegationLedger:
                 )
                 last = None if last is not None and now < last else last  # a far-behind mark was a reset
                 for schedule_row in connection.execute("SELECT * FROM schedules WHERE state = 'ACTIVE' ORDER BY schedule_id").fetchall():
-                    scheduled += self._materialize(connection, self._schedule(schedule_row), now, healed)
+                    scheduled += self._materialize_guarded(connection, schedule_row, now, healed)
             for row in connection.execute("SELECT * FROM delegations WHERE state = 'ARMED' ORDER BY fire_at, delegation_id").fetchall():
                 verdict = judge_due(now, _parse(row["fire_at"]), _parse(row["expires_at"]), last)
                 if verdict is Due.EXPIRE:

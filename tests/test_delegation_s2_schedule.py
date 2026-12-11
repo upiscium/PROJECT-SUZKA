@@ -33,19 +33,12 @@ def utc(*parts: int) -> datetime:
     return datetime(*parts, tzinfo=UTC)
 
 
-def zones_available(*names: str) -> bool:
-    try:
-        for name in names:
-            ZoneInfo(name)
-    except Exception:
-        return False
-    return True
+def test_the_tz_database_is_present() -> None:
+    """The DST tests must run, not skip: ``tzdata`` is an unconditional dependency, so a missing zone is a failure."""
 
+    for name in ("America/New_York", "Europe/London", "Asia/Tokyo", "Australia/Lord_Howe", "America/Sao_Paulo"):
+        ZoneInfo(name)
 
-needs_tzdata = pytest.mark.skipif(
-    not zones_available("America/New_York", "Europe/London", "Asia/Tokyo", "Australia/Lord_Howe", "America/Sao_Paulo"),
-    reason="the IANA time zone database is not installed",
-)
 
 
 def interval(seconds: int = 600, anchor: datetime = T0) -> RecurrenceSpec:
@@ -129,7 +122,6 @@ DAILY_TABLE = [
 ]
 
 
-@needs_tzdata
 @pytest.mark.parametrize(("spec", "not_before", "expected"), DAILY_TABLE)
 def test_daily_and_weekly_first_occurrence(spec: RecurrenceSpec, not_before: datetime, expected: datetime) -> None:
     assert first_occurrence(spec, not_before) == expected
@@ -162,13 +154,11 @@ DST_TABLE = [
 ]
 
 
-@needs_tzdata
 @pytest.mark.parametrize(("name", "spec", "not_before", "expected"), DST_TABLE, ids=[row[0] for row in DST_TABLE])
 def test_dst_table(name: str, spec: RecurrenceSpec, not_before: datetime, expected: datetime) -> None:
     assert first_occurrence(spec, not_before) == expected
 
 
-@needs_tzdata
 @pytest.mark.parametrize(("tz", "at", "start"), [
     ("America/New_York", "02:30", date(2026, 1, 1)), ("America/New_York", "01:30", date(2026, 1, 1)),
     ("Europe/London", "01:30", date(2026, 1, 1)), ("Australia/Lord_Howe", "02:15", date(2026, 1, 1)),
@@ -189,7 +179,6 @@ def test_exactly_one_occurrence_per_local_date_through_a_whole_year(tz: str, at:
     assert all((b - a) == timedelta(days=1) for a, b in zip(seen, seen[1:], strict=False)), "a local day was skipped or doubled"
 
 
-@needs_tzdata
 def test_dst_weekly_walk_never_doubles() -> None:
     spec = weekly("01:30", "America/New_York", 6)  # Sundays; includes the overlap Sunday 2026-11-01 and the gap Sunday 2026-03-08
     current = first_occurrence(spec, utc(2026, 1, 1))
@@ -599,3 +588,37 @@ def test_cli_cancel_unknown_and_notification_shows_skipped(tmp_path: Path) -> No
     DelegationTrigger(ledger, 1.0).tick()
     out = run_cli(db, "notifications", "list")[1]
     assert "(skipped 5 earlier)" in out and out.count("NEW") == 2
+
+
+# ------------------------------------------------------------------ one bad schedule never blocks the sweep
+
+
+def test_a_year_9999_reading_does_not_block_one_shots_or_the_clock_mark(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    ledger, clock = make(tmp_path)
+    sch = schedule(ledger, interval(600), window=300)
+    one_shot = ledger.register(fire_at=T0, expires_at=T0 + timedelta(minutes=30), label="plain", idempotency_key="one")
+    clock.now = datetime(9999, 6, 1, tzinfo=UTC)
+    with caplog.at_level("WARNING"):
+        sweep = ledger.sweep()
+        ledger.sweep()
+    assert sweep.expired == 1 and ledger.get(one_shot.delegation_id).state is State.EXPIRED  # the one-shot was still judged
+    assert ledger.get_schedule(sch.schedule_id).next_due == T0  # unchanged, not half-moved
+    assert occurrences(ledger, sch.schedule_id) == []
+    assert len([r for r in caplog.records if sch.schedule_id in r.getMessage()]) == 1  # logged once
+    with sqlite3.connect(ledger.path) as db:
+        assert db.execute("SELECT last_seen_utc FROM clock_seen").fetchone()[0].startswith("9999")  # the mark was kept
+
+
+def test_a_schedule_with_an_unknown_zone_is_skipped_and_the_others_run(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    ledger, clock = make(tmp_path)
+    good = schedule(ledger, interval(600), key="good", window=300)
+    bad = schedule(ledger, daily("09:00", "UTC"), key="bad")
+    with sqlite3.connect(ledger.path) as db:  # a database from a machine whose tz data had this zone
+        db.execute("DROP TRIGGER schedules_only_cursor_and_cancel")  # test-only: the trigger rightly forbids this edit
+        db.execute("UPDATE schedules SET tz = 'Mars/Olympus', next_due_utc = '2026-12-10T10:00:00.000000Z' WHERE schedule_id = ?", (bad.schedule_id,))
+    clock.now = T0
+    with caplog.at_level("WARNING"):
+        assert DelegationTrigger(ledger, 1.0).tick() == 1
+        DelegationTrigger(ledger, 1.0).tick()
+    assert len(occurrences(ledger, good.schedule_id)) == 1 and occurrences(ledger, bad.schedule_id) == []
+    assert len([r for r in caplog.records if bad.schedule_id in r.getMessage()]) == 1
