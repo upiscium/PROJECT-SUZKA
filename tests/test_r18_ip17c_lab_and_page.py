@@ -487,6 +487,36 @@ def test_without_the_chat_turns_flag_the_lab_keeps_production_chat_turns_off(tmp
     assert code == 0 and load_settings(lab / "config.yaml").chat_turns.enabled is False
 
 
+# ============================================ lab_prepare with --recall-ledger
+
+
+def test_recall_ledger_flag_switches_it_on_in_the_lab_only_with_files_inside_the_lab(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, out, err, lab, prod = _run(tmp_path, capsys, "--recall-ledger", recall_ledger={"enabled": False, "max_page_count": 256})
+    assert (code, out, err) == (0, "8000\n", "")
+    assert yaml.safe_load(prod.read_text(encoding="utf-8"))["recall_ledger"]["enabled"] is False  # production's file is only read
+    settings = load_settings(lab / "config.yaml")
+    assert settings.recall_ledger.enabled is True and settings.recall_ledger.max_page_count == 256  # other settings kept
+    for path in (settings.recall_ledger.path, settings.recall_ledger.shadow_path):
+        assert not path.is_absolute() and (lab / path).resolve().is_relative_to(lab.resolve())
+    assert settings.chat_turns.enabled is False and settings.r18.enabled is False and settings.r19.enabled is False
+
+
+def test_recall_ledger_flag_replaces_production_paths_with_lab_paths(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, _err, lab, _prod = _run(
+        tmp_path, capsys, "--recall-ledger",
+        recall_ledger={"path": "/opt/project-suzka/.suzka/x.sqlite3", "shadow_path": "../../prod/y.sqlite3"},
+    )
+    assert code == 0
+    settings = load_settings(lab / "config.yaml")
+    assert str(settings.recall_ledger.path).startswith(".suzka/private/recall_ledger/")
+    assert str(settings.recall_ledger.shadow_path).startswith(".suzka/private/recall_ledger/")
+
+
+def test_without_the_recall_ledger_flag_the_lab_keeps_it_off(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    code, _out, _err, lab, _ = _run(tmp_path, capsys)
+    assert code == 0 and load_settings(lab / "config.yaml").recall_ledger.enabled is False
+
+
 def test_an_unknown_flag_is_still_refused(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     code, _out, err, _lab, _ = _run(tmp_path, capsys, "--chat-turn")
     assert code == 2 and "--chat-turns" in err

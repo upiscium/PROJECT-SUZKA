@@ -47,7 +47,7 @@ def test_file_is_private_and_wal_and_strict(tmp_path: Path) -> None:
     assert stat.S_IMODE(os.stat(ledger.path).st_mode) == 0o600 and stat.S_IMODE(os.stat(ledger.path.parent).st_mode) == 0o700
     with sqlite3.connect(ledger.path) as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert "STRICT" in db.execute("SELECT sql FROM sqlite_master WHERE name = 'delegations'").fetchone()[0]
 
 

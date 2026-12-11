@@ -2146,6 +2146,7 @@ dependencies = [
     { name = "torchvision" },
     { name = "transformers" },
     { name = "trl" },
+    { name = "tzdata" },
     { name = "uvicorn" },
 ]
 
@@ -2175,6 +2176,7 @@ requires-dist = [
     { name = "torchvision" },
     { name = "transformers", specifier = ">=5.10" },
     { name = "trl" },
+    { name = "tzdata" },
     { name = "uvicorn" },
 ]
 
