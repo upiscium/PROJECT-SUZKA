@@ -655,3 +655,42 @@ def test_when_disabled_nothing_is_created_and_no_thread_exists(tmp_path: Path) -
         DelegationWatchSettings(roots=[Path("relative")])
     assert list(tmp_path.iterdir()) == []
     assert "Thread(" not in WATCHER.read_text(encoding="utf-8")
+
+
+def test_a_ledger_fault_does_not_silence_the_hooks_and_still_propagates(tmp_path: Path) -> None:
+    ledger = DelegationLedger(tmp_path / "ledger.sqlite3")
+    trigger = DelegationTrigger(ledger, 0.05)
+    ran: list[int] = []
+    trigger.add_tick_hook(lambda: ran.append(1))
+
+    def broken() -> None:
+        raise ContractRefusal("STORE_INVALID", "boom")
+
+    ledger.sweep = broken  # type: ignore[method-assign]
+    with pytest.raises(ContractRefusal):
+        trigger.tick()
+    assert ran == [1]
+
+    def bad_hook() -> None:
+        raise RuntimeError("hook")
+
+    trigger.add_tick_hook(bad_hook)
+    with pytest.raises(ContractRefusal):  # a failing hook must not replace the original error
+        trigger.tick()
+
+
+def test_an_old_watch_store_is_refused_cleanly_and_left_alone(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    store = tmp_path / "old.sqlite3"
+    with sqlite3.connect(store) as db:  # a version-1 store: no good_sig column
+        db.execute("CREATE TABLE watches (watch_id TEXT PRIMARY KEY, last_sig TEXT)")
+        db.execute("PRAGMA user_version = 1")
+    with pytest.raises(ContractRefusal) as error:
+        FileWatcher(store, [root])
+    assert error.value.code == "STORE_INVALID" and "old.sqlite3" in str(error.value) and "aside" in str(error.value)
+    with sqlite3.connect(store) as db:  # untouched: not migrated, not deleted
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert [r[0] for r in db.execute("SELECT name FROM sqlite_master")] == ["watches", "sqlite_autoindex_watches_1"]
+    assert watch_cli.main(["--db", str(store), "--root", str(root), "watches", "list"]) == 1
+    assert capsys.readouterr().err.startswith("delegation: STORE_INVALID")

@@ -46,7 +46,7 @@ from suzka.delegation.contracts import ContractRefusal
 from suzka.delegation.ledger import utc_now
 
 _LOG = logging.getLogger(__name__)
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2  # 2: watches.good_sig
 _FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 BUSY_TIMEOUT_S: Final = 5.0
 MIN_INTERVAL_S: Final = 5
@@ -393,7 +393,10 @@ class FileWatcher:
                     for statement in _statements():
                         connection.execute(statement)
                 elif version != SCHEMA_VERSION:
-                    raise ContractRefusal("STORE_INVALID", "unsupported watch store schema")
+                    raise ContractRefusal(
+                        "STORE_INVALID",
+                        f"the watch store {path} has schema {version}, this build needs {SCHEMA_VERSION}. Move the old file "
+                        "(and its -wal / -shm) aside and restart; it is never migrated or deleted automatically")
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:

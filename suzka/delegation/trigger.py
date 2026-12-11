@@ -85,8 +85,15 @@ class DelegationTrigger:
                 _LOG.warning("delegation tick hook failed: %s", type(error).__name__)
 
     def tick(self) -> int:
-        """One due check; returns how many delegations fired."""
+        """One due check; returns how many delegations fired.  The hooks run last, also when the ledger work raised
+        (the exception still propagates; a hook failure never replaces it)."""
 
+        try:
+            return self._tick_due()
+        finally:
+            self._run_hooks()  # after the sweep and fires: slow hashing never delays a due one-shot
+
+    def _tick_due(self) -> int:
         fired = 0
         for delegation_id in self._ledger.sweep().due:
             if not self._ledger.claim(delegation_id):
@@ -100,7 +107,6 @@ class DelegationTrigger:
                     self._ledger.fail(delegation_id, Reason.FIRE_ERROR)
                 except ContractRefusal:
                     pass
-        self._run_hooks()  # after the sweep and fires: slow hashing never delays a due one-shot
         return fired
 
     def _run(self) -> None:
