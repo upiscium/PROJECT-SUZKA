@@ -8,7 +8,7 @@
 # keep experiments short.
 #
 # Usage (on the deploy host, as a user with sudo):
-#   scripts/lab-from-production.sh [--port N] [--timeout SECONDS] [--keep] [--r18] [--r19] [--chat-turns] -- CMD...
+#   scripts/lab-from-production.sh [--port N] [--timeout SECONDS] [--keep] [--r18] [--r19] [--chat-turns] [--recall-ledger] -- CMD...
 #
 # --r18 (#411 D1 r7 §9-1, IP-17c) switches R18 on in the LAB only, for an
 # approval-relevant run started with the Human's own privileges (attended, HD-15):
@@ -22,6 +22,10 @@
 # --chat-turns switches the durable chat turns (R23, POST /api/chat/turns) on in the LAB config only, and lets the lab API be called
 # from http://127.0.0.1:3101 / http://localhost:3101 (a `next dev -p 3101` pointed at the lab port); the deployed code
 # must already contain R23 (it is disabled by default there). Production config is only read.
+#
+# --recall-ledger switches the recall-event ledger (#489/#488) on in the LAB config only; its ledger and shadow files are inside
+# the lab directory (.suzka/private/recall_ledger/). Read them with `python -m suzka.runtime.retention_shadow --config LAB/config.yaml
+# check|report|snapshot|shadow` (use --keep so the lab survives the run). Production config is only read.
 #
 # --r19 rehearses R19 before it is enabled in production. R19 on in the LAB
 # only: the Scheduler thread runs, Wakes are materialized from the subject's
@@ -53,6 +57,7 @@ KEEP=0
 R18=0
 R19=0
 CHAT_TURNS=0
+RECALL_LEDGER=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -62,12 +67,13 @@ while [[ $# -gt 0 ]]; do
     --r18) R18=1; shift ;;
     --r19) R19=1; shift ;;
     --chat-turns) CHAT_TURNS=1; shift ;;
+    --recall-ledger) RECALL_LEDGER=1; shift ;;
     --) shift; break ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
 if [[ $# -eq 0 ]]; then
-  printf 'usage: %s [--port N] [--timeout S] [--keep] [--r18] [--r19] [--chat-turns] -- CMD...\n' "$0" >&2
+  printf 'usage: %s [--port N] [--timeout S] [--keep] [--r18] [--r19] [--chat-turns] [--recall-ledger] -- CMD...\n' "$0" >&2
   exit 2
 fi
 if ! [[ "${PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
@@ -140,6 +146,9 @@ if [[ "${R19}" == 1 ]]; then
 fi
 if [[ "${CHAT_TURNS}" == 1 ]]; then
   PREPARE_ARGS+=(--chat-turns)
+fi
+if [[ "${RECALL_LEDGER}" == 1 ]]; then
+  PREPARE_ARGS+=(--recall-ledger)
 fi
 PREPARED="$(sudo -u "${SERVICE_USER}" env -i "${SERVICE_ENV[@]}" PYTHONPATH="${PROD_ROOT}" \
   "${PYTHON}" "${LAB}/lab_prepare.py" "${PREPARE_ARGS[@]}")"
