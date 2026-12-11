@@ -1,4 +1,4 @@
-"""Delegation S1 (#430): the one-shot Trigger thread.
+"""Delegation S1+S2 (#430): the Trigger thread (one-shot delegations and the occurrences of recurring schedules).
 
 Owns: waking up, asking the ledger what is due, and the claim-then-fire of each due delegation.
 May: read and write the delegation ledger.

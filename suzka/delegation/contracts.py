@@ -34,7 +34,8 @@ MAX_LABEL: Final = 120
 
 
 class Kind(StrEnum):
-    ONE_SHOT = "ONE_SHOT"  # recurring is S2 and not approved
+    ONE_SHOT = "ONE_SHOT"
+    OCCURRENCE = "OCCURRENCE"  # S2: one materialized occurrence of a recurring schedule; otherwise an ordinary one-shot
 
 
 class Requester(StrEnum):

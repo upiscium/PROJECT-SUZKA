@@ -22,6 +22,7 @@ dependencies = [
     "torchvision",
     "transformers>=5.10",
     "trl",
+    "tzdata",
     "uvicorn",
 ]
 
