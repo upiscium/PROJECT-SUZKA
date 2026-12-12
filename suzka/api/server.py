@@ -100,6 +100,7 @@ from suzka.runtime.domain_quarantine import DomainQuarantinePolicy
 from suzka.runtime.event_journal import EventJournalAdmissionBand
 from suzka.delegation.ledger import DelegationLedger
 from suzka.delegation.trigger import DelegationTrigger
+from suzka.delegation.subagent import SubAgentLimits, SubAgentRunner
 from suzka.delegation.watcher import FileWatcher, WatchLimits
 from suzka.runtime.hard_band_watcher import HARD_BAND_LOG_NAME, HardBandWatcher
 from suzka.runtime.startup_reconciliation import StartupReconciliationCoordinator
@@ -369,6 +370,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ).tick)
                 except Exception:  # a bad watch config costs the Watcher only, never the one-shot Trigger
                     logging.getLogger(__name__).warning("File Watcher could not start; watches are off in this cycle", exc_info=True)
+            sub = app_settings.delegation_subagent
+            if sub.enabled:  # S4: the stub SubAgent also rides the tick; jobs run on short-lived threads
+                try:
+                    trigger.add_tick_hook(SubAgentRunner(
+                        sub.path, limits=SubAgentLimits(sub.max_concurrent, sub.max_output_bytes)).tick)
+                except Exception:  # a bad sub-agent config costs the SubAgent only
+                    logging.getLogger(__name__).warning("Sub-agent runner could not start; jobs are off in this cycle", exc_info=True)
             trigger.start()
         except Exception:
             logging.getLogger(__name__).warning(
