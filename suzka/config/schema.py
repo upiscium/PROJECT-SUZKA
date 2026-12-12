@@ -648,6 +648,19 @@ class DelegationWatchSettings(StrictBaseModel):
         return roots
 
 
+class DelegationSubAgentSettings(StrictBaseModel):
+    """Delegation S4 (#430): a read-only stub SubAgent whose only effect is a stored CANDIDATE row.
+
+    OFF by default: when false there is no file and nothing runs.  It also needs ``delegation.enabled`` (it runs on the
+    Trigger's tick).  Jobs are queued by the Human's CLI; the only executor shipped is ``stub`` (no model, no I/O).
+    Results are never handed to the subject."""
+
+    enabled: StrictBool = False
+    path: Path = Path(".suzka/private/delegation/subagent.sqlite3")
+    max_concurrent: StrictInt = Field(default=1, ge=1, le=4)
+    max_output_bytes: StrictInt = Field(default=16 * 1024, ge=256, le=1024 * 1024)
+
+
 class RecallLedgerSettings(StrictBaseModel):
     """#489/#488 first slice: the recall-event ledger and its shadow retention score.
 
@@ -857,6 +870,7 @@ class Settings(StrictBaseModel):
     r19: R19Settings = Field(default_factory=R19Settings)
     delegation: DelegationSettings = Field(default_factory=DelegationSettings)
     delegation_watch: DelegationWatchSettings = Field(default_factory=DelegationWatchSettings)
+    delegation_subagent: DelegationSubAgentSettings = Field(default_factory=DelegationSubAgentSettings)
     values: ValueSystemSettings = Field(default_factory=ValueSystemSettings)
 
     @model_validator(mode="after")

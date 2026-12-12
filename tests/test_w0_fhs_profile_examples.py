@@ -49,6 +49,7 @@ PATH_FIELDS = (
     ("r18", "target_path"),
     ("delegation", "path"),
     ("delegation_watch", "path"),
+    ("delegation_subagent", "path"),
 )
 
 

@@ -155,6 +155,10 @@ delegation_watch:
   enabled: false
   path: /var/lib/project-suzka/delegation/watch.sqlite3
   roots: []
+delegation_subagent:
+  # #430 S4: read-only stub SubAgent -> stored CANDIDATE rows (needs delegation.enabled).  OFF: no file.
+  enabled: false
+  path: /var/lib/project-suzka/delegation/subagent.sqlite3
 # IP-11 (#379): the subject's own Goal proposal from an INTEREST Motivation.
 # Inert until the one-time operator activation (POST /api/r16/self-goal/activate).
 self_goal:
